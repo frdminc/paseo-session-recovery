@@ -1520,3 +1520,94 @@ describe("manual review and concurrent changes", () => {
     await expect(f.service.scanNow()).rejects.toThrow(/paused/); await expect(f.service.exclude("session", true)).rejects.toThrow(/paused/); expect(f.send).not.toHaveBeenCalled();
   });
 });
+
+describe("Pi goal commands and their turn events", () => {
+  // Pi reports a command that starts no model turn only as a completed turn.
+  type Event = Omit<RecoveryEvent, "agent">;
+  const started = (turnId: string) => ({ kind: "start", turnId }) as Event;
+  const completed = (turnId: string) => ({ kind: "end", turnId, outcome: { kind: "completed" } }) as Event;
+  const canceled = (turnId: string) => ({ kind: "end", turnId, outcome: { kind: "canceled", reason: "interrupted" } }) as Event;
+  const reading = (state: GoalReading["state"], key = "original-goal"): GoalReading => ({ state, key, evidence: true, source: "pi" });
+  async function pi(state: GoalReading["state"] = "active", running = false) {
+    const f = fixture({ enabled: false, continueGoals: false }); f.a.provider = "pi"; f.a.sessionId = "native-fixture"; f.idle();
+    f.setGoal(reading(state)); f.setDetails({ reading: reading(state), objective: "Fixture objective", revision: "native", tokenBudget: 2000, tokensUsed: 3 });
+    await f.service.configure(f.settings);
+    if (running) { f.a.status = "running"; f.a.activeTurn = "turn-1"; }
+    return f;
+  }
+  // Runs one control action while the given provider events arrive.
+  async function act(f: Awaited<ReturnType<typeof pi>>, to: GoalReading["state"], events: Event[]) {
+    const view = await f.service.readGoalEditor("session"), seen: Promise<void>[] = [];
+    f.controlGoal.mockImplementationOnce(async (_id, _revision, _action, _expected, guard, _messageId, submitted) => {
+      submitted(); for (const event of events) { seen.push(f.event(event)); guard(); }
+      return reading(to);
+    });
+    try { return await f.service.actOnGoal({ ticket: view.actionTicket! }); } finally { await Promise.all(seen); }
+  }
+
+  it("accepts an idle pause that reports only its completion", async () => {
+    const f = await pi();
+    expect(await f.service.readGoalEditor("session")).toMatchObject({ source: "pi", action: "pause", actionTicket: expect.any(String), ticket: expect.any(String) });
+    await expect(act(f, "paused", [completed("command")])).resolves.toEqual({ ok: true });
+    expect(f.saved.records.session).toMatchObject({ phase: "completed", reason: "goal_paused" }); expect(f.send).not.toHaveBeenCalled();
+  });
+  it("accepts an idle resume followed by pi-goal's continuation turn", async () => {
+    const f = await pi("paused");
+    expect(await f.service.readGoalEditor("session")).toMatchObject({ action: "resume", actionTicket: expect.any(String) });
+    await expect(act(f, "active", [completed("command"), started("continuation"), completed("continuation")])).resolves.toEqual({ ok: true });
+    expect(f.saved.records.session.reason).not.toBe("uncertain_send"); expect(f.send).not.toHaveBeenCalled();
+  });
+  it("accepts a busy pause that interrupts the running turn", async () => {
+    const f = await pi("active", true);
+    expect(await f.service.readGoalEditor("session")).toMatchObject({ action: "pause", ticket: null, actionNote: expect.stringContaining("interrupt") });
+    expect(await f.service.goalControl("session", true, false, true)).toMatchObject({ nativeAction: "pause", nativeActionReady: true });
+    await expect(act(f, "paused", [canceled("turn-1"), completed("command")])).resolves.toEqual({ ok: true });
+    expect(f.saved.records.session.reason).not.toBe("uncertain_send");
+  });
+  it.each([
+    ["the earlier turn completing", true, completed("turn-1")],
+    ["another turn being canceled", true, canceled("other")],
+    ["an unrelated cancellation while idle", false, canceled("other")],
+    ["a failure", false, { kind: "end", turnId: "command", outcome: { kind: "failed", error: {} } } as Event],
+  ] as const)("still rejects %s during a pause", async (_name, running, event) => {
+    const f = await pi("active", running), stored: unknown[] = [], save = f.store.save.getMockImplementation()!;
+    // The late event may update the record afterwards, so note each stored reason.
+    f.store.save.mockImplementation(async (state) => { stored.push(state.records.session?.reason); await save(state); });
+    await expect(act(f, "paused", [event])).rejects.toThrow(/session changed/);
+    expect(stored).toContain("uncertain_send");
+  });
+  it("offers no resume while a turn is running", async () => {
+    const f = await pi("paused", true);
+    expect(await f.service.readGoalEditor("session")).toMatchObject({ source: "pi", action: null, actionTicket: null, ticket: null });
+    expect(await f.service.goalControl("session", true, false, true)).toMatchObject({ nativeAction: "resume", nativeActionReady: false, nativeActionNote: "Turn running. Wait for it to finish." });
+    expect(f.controlGoal).not.toHaveBeenCalled();
+  });
+  it("withdraws resume when a turn starts while the goal is being read", async () => {
+    const f = await pi("paused"); let seen: Promise<void> | undefined;
+    f.goalDetails.mockImplementationOnce(async () => {
+      f.a.status = "running"; f.a.activeTurn = "other"; seen = f.event(started("other"));
+      return { reading: reading("paused"), objective: "Fixture objective", revision: "native", tokenBudget: 2000, tokensUsed: 3 };
+    });
+    expect(await f.service.readGoalEditor("session")).toMatchObject({ action: null, actionTicket: null, ticket: null });
+    await seen;
+  });
+  it("accepts both turns of an edit: an end-only clear, then a started replacement", async () => {
+    const f = await pi(), view = await f.service.readGoalEditor("session"), seen: Promise<void>[] = [];
+    f.editGoal.mockImplementationOnce(async (_id, _revision, _objective, _expected, guard, _messageId, submitted) => {
+      for (const events of [[completed("clear")], [started("set"), completed("set"), started("continuation")]]) {
+        submitted(); for (const event of events) { seen.push(f.event(event)); guard(); }
+      }
+      return reading("active", "edited-goal");
+    });
+    await expect(f.service.editGoal({ ticket: view.ticket!, objective: "Edited objective" })).resolves.toEqual({ ok: true });
+    await Promise.all(seen);
+  });
+  it("still rejects an interrupted turn during an edit", async () => {
+    const f = await pi(), view = await f.service.readGoalEditor("session"); let seen: Promise<void> | undefined;
+    f.editGoal.mockImplementationOnce(async (_id, _revision, _objective, _expected, guard, _messageId, submitted) => {
+      submitted(); seen = f.event(canceled("other")); guard(); return reading("active", "edited-goal");
+    });
+    await expect(f.service.editGoal({ ticket: view.ticket!, objective: "Edited objective" })).rejects.toThrow(/session changed/);
+    await seen;
+  });
+});

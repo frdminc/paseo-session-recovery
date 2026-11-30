@@ -1,5 +1,6 @@
 import type { PaseoAgent } from "@getpaseo/client";
 import { createHash } from "node:crypto";
+import { constants } from "node:fs";
 import { lstat, open } from "node:fs/promises";
 import { isAbsolute } from "node:path";
 import { setImmediate } from "node:timers/promises";
@@ -114,7 +115,7 @@ export class OmpGoals {
       if (hit?.session !== session || hit.path !== path || hit.inode !== before.ino || hit.dev !== before.dev || size < hit.size || size === hit.size && before.mtimeNs !== hit.mtime) hit = undefined;
       if (hit && hit.size === size && hit.mtime === before.mtimeNs) return hit.value;
       if (size - (hit?.offset ?? 0) > (hit ? appendLimit : coldLimit)) return empty();
-      const file = await open(path, "r");
+      const file = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
       try {
         const stat = await file.stat({ bigint: true }); if (stat.ino !== before.ino || stat.dev !== before.dev) return empty();
         const state = hit?.index ?? index(); let offset = hit?.offset ?? 0, tail = Buffer.alloc(0), readOffset = offset;

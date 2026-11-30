@@ -18,6 +18,7 @@ import { OpenCodeGoals } from "./opencode-goals";
 import { ClaudeGoals } from "./claude-goals";
 import { DevinGoals, DEVIN_GOAL_RPC, type DevinNativeOutput } from "./devin-native-goals";
 import { OmpGoals } from "./omp-goals";
+import { PiGoals } from "./pi-goals";
 import { OmpNativeGoals, OMP_GOAL_RPC, type OmpNativeOutput } from "./omp-native-goals";
 import { controlSessionGoal } from "./session-goal-controls";
 import { GOAL_PROMPT } from "../shared/contracts";
@@ -60,6 +61,7 @@ export function nativeGoalCommand(commands: readonly { name: string; kind?: stri
     claude: ["Set a goal — keep working until the condition is met"],
     omp: [],
     devin: ["Set a goal the agent keeps working on until it is done"],
+    pi: ["Set, view, pause, resume, clear, or configure a long-running goal"],
   };
   return commands.some((command) => command.name === "goal" && command.kind === (source === "claude" ? "skill" : "command") && descriptions[source].includes(command.description));
 }
@@ -164,6 +166,12 @@ export async function openLocalHost(configuredHome: string, parentPid = process.
   const openCodeGoals = new OpenCodeGoals(home);
   const claudeGoals = new ClaudeGoals(home);
   const ompGoals = new OmpGoals();
+  // Asking for commands must not load a closed session.
+  const piGoals = new PiGoals(home, async (agent) => {
+    if (agent.status !== "idle" && agent.status !== "running") return false;
+    const result = await driver.listCommands(agent.id).catch(() => null);
+    return !!result && !result.error && nativeGoalCommand(result.commands, "pi");
+  });
   const devinGoals = new DevinGoals(home, async input => await driver.invokePluginRpc("session-recovery", DEVIN_GOAL_RPC, input) as DevinNativeOutput);
   const ompNativeGoals = new OmpNativeGoals(async (input) => await driver.invokePluginRpc("session-recovery", OMP_GOAL_RPC, input) as OmpNativeOutput);
   const ompDetails = async (agent: PaseoAgent): Promise<GoalDetails | null> => {
@@ -248,6 +256,8 @@ export async function openLocalHost(configuredHome: string, parentPid = process.
         }
         const omp = options?.allowTimeline === false && !options.inspectOmp ? ompGoals.cached(agent) : await ompDetails(agent);
         if (omp) return omp.reading;
+        const pi = options?.allowTimeline === false && !options.inspectOmp ? piGoals.cached(agent) : await piGoals.details(agent); await check();
+        if (pi) return pi.reading;
         // 화면의 자동 발견 조회는 휴면 대화를 복원하지 않는다.
         // 사용자의 명시적인 선택과 선택된 Goal의 실행 전 검사는 기존 경로를 쓴다.
         if (options?.allowTimeline === false) return { state: "unknown", key: null, evidence: false, source: "timeline" };
@@ -270,7 +280,7 @@ export async function openLocalHost(configuredHome: string, parentPid = process.
         await check();
         const agent = (await paseo.agents.ref(id).refresh())?.agent;
         if (!agent) return null;
-        const details = await devinGoals.details(agent) ?? await ompDetails(agent) ?? await openCodeGoals.details(agent) ?? await claudeGoals.details(agent) ?? (agent.persistence?.sessionId ? await codexGoals.details(agent.provider, agent.persistence.sessionId) : null);
+        const details = await devinGoals.details(agent) ?? await ompDetails(agent) ?? await openCodeGoals.details(agent) ?? await claudeGoals.details(agent) ?? await piGoals.details(agent) ?? (agent.persistence?.sessionId ? await codexGoals.details(agent.provider, agent.persistence.sessionId) : null);
         await check();
         return details ?? (options?.allowTimeline === false ? null : await timelineDetails(id));
       },
@@ -279,7 +289,7 @@ export async function openLocalHost(configuredHome: string, parentPid = process.
         const agent = (await paseo.agents.ref(id).refresh())?.agent;
         checkGoalSession(agent ? metadata(agent) : null, expected, "initial");
         if (!agent?.persistence?.sessionId) throw new RecoveryError("The session's saved history is unavailable.");
-        const details = await devinGoals.details(agent) ?? await ompDetails(agent) ?? await openCodeGoals.details(agent) ?? await claudeGoals.details(agent) ?? await codexGoals.details(agent.provider, agent.persistence.sessionId);
+        const details = await devinGoals.details(agent) ?? await ompDetails(agent) ?? await openCodeGoals.details(agent) ?? await claudeGoals.details(agent) ?? await piGoals.details(agent) ?? await codexGoals.details(agent.provider, agent.persistence.sessionId);
         const source = details?.reading.source;
         if (details && source === "devin" && details.nativeControls) {
           const workspace = expected.workspaceId ? await paseo.workspaces.ref(expected.workspaceId).refresh() : null;
@@ -307,8 +317,10 @@ export async function openLocalHost(configuredHome: string, parentPid = process.
             fetch: () => fetch(id), details: () => claudeGoals.details(agent),
             pause: () => driver.cancelAgent(id), resume: async () => { await driver.sendAgentMessage(id, GOAL_PROMPT, { messageId, activeTurnBehavior: "steer" }); } });
         }
-        if (source !== "codex" && source !== "opencode") throw new RecoveryError("This provider does not expose native pause and resume controls.");
-        const idleOnly = source === "opencode";
+        if (source !== "codex" && source !== "opencode" && source !== "pi") throw new RecoveryError("This provider does not expose native pause and resume controls.");
+        // Older daemons interrupt the running turn to deliver Pi's command.
+        // Pausing may do that; resuming must never abort unrelated work.
+        const idleOnly = source === "opencode" || source === "pi" && action === "resume";
         checkGoalSession(metadata(agent), expected, "initial", idleOnly);
         const commands = await paseo.agents.ref(id).commands();
         if (commands.error || !nativeGoalCommand(commands.commands, source)) throw new RecoveryError("Native goal commands are unavailable for this session.");
@@ -323,6 +335,7 @@ export async function openLocalHost(configuredHome: string, parentPid = process.
           catch { throw new RecoveryError("The goal action delivery could not be confirmed. Check the conversation and reload before trying again."); }
         };
         return source === "opencode" ? openCodeGoals.control(agent, revision, action, guard, send)
+          : source === "pi" ? piGoals.control(agent, revision, action, guard, send)
           : codexGoals.control(agent.provider, agent.persistence.sessionId, revision, action, guard, send);
       },
       async editGoal(id, revision, objective, expected, guard, messageId, submitted) {
@@ -330,7 +343,7 @@ export async function openLocalHost(configuredHome: string, parentPid = process.
         const agent = (await paseo.agents.ref(id).refresh())?.agent;
         checkGoalSession(agent ? metadata(agent) : null, expected, "initial");
         if (!agent?.persistence?.sessionId) throw new RecoveryError("The session's saved history is unavailable.");
-        const details = await openCodeGoals.details(agent) ?? await claudeGoals.details(agent) ?? await codexGoals.details(agent.provider, agent.persistence.sessionId);
+        const details = await openCodeGoals.details(agent) ?? await claudeGoals.details(agent) ?? await piGoals.details(agent) ?? await codexGoals.details(agent.provider, agent.persistence.sessionId);
         const source = details?.reading.source;
         if (!source || source === "timeline" || source === "omp") throw new RecoveryError("This provider's native goal editor is unavailable.");
         const idleOnly = source !== "codex";
@@ -341,20 +354,34 @@ export async function openLocalHost(configuredHome: string, parentPid = process.
         if (commands.error || !nativeGoalCommand(commands.commands, source)) throw new RecoveryError("Native goal commands are unavailable for this session.");
         await check(); guard();
         try {
-          const send = async () => {
+          let sends = 0, ownMessageAt = expected.lastUserMessageAt;
+          const send = async (piCommand?: string, dispatched?: () => void) => {
             if (driver.getLastServerInfoMessage()?.features?.agentRequestReceipts !== true) throw new RecoveryError("This daemon does not advertise durable message receipts.");
-            checkGoalSession(await fetch(id), expected, "final", idleOnly);
+            let current = await fetch(id), baseline = expected;
+            if (sends > 0) {
+              // Pi's second command follows our own first one: wait for that
+              // short turn, which also moved the last-message timestamp. A later
+              // move is someone else's message and still counts as a change.
+              for (let n = 0; n < 20 && current && busy(current); n++) { await new Promise((resolve) => setTimeout(resolve, 250)); guard(); current = await fetch(id); }
+              if (current) baseline = { ...expected, lastUserMessageAt: ownMessageAt === expected.lastUserMessageAt ? current.lastUserMessageAt : ownMessageAt };
+            }
+            checkGoalSession(current, baseline, "final", idleOnly);
             const currentWorkspace = await paseo.workspaces.ref(workspace.id).refresh();
             if (!currentWorkspace || currentWorkspace.archivingAt) throw new RecoveryError("This workspace is unavailable.");
-            await check(); guard(); submitted();
+            await check(); guard(); submitted(); dispatched?.();
             // OpenCode strips one wrapping quote at each edge. Wrapping the raw
             // objective preserves quotes/newlines without JSON escape sequences.
-            const command = source === "opencode" ? `/goal edit "${objective.trim()}"` : `/goal ${objective.trim()}`;
-            try { await driver.sendAgentMessage(id, command, { messageId, activeTurnBehavior: "steer" }); }
+            const command = piCommand ?? (source === "opencode" ? `/goal edit "${objective.trim()}"` : `/goal ${objective.trim()}`);
+            // Each message needs its own receipt ID.
+            const receipt = sends++ ? `${messageId}-${sends}` : messageId;
+            try { await driver.sendAgentMessage(id, command, { messageId: receipt, activeTurnBehavior: "steer" }); }
             catch { throw new RecoveryError("The goal edit delivery could not be confirmed. Check the conversation and reload before trying again."); }
+            // The daemon records a message before it answers the send request.
+            if (piCommand && sends === 1) ownMessageAt = (await fetch(id))?.lastUserMessageAt ?? ownMessageAt;
           };
           return source === "opencode" ? await openCodeGoals.edit(agent, revision, objective, guard, send)
             : source === "claude" ? await claudeGoals.edit(agent, revision, objective, guard, send)
+            : source === "pi" ? await piGoals.edit(agent, revision, objective, guard, send)
             : await codexGoals.edit(agent.provider, agent.persistence.sessionId, revision, objective, guard, send);
         } catch (error) { throw new RecoveryError(error instanceof Error ? error.message : "The provider could not confirm the goal edit. Reload before trying again."); }
       },

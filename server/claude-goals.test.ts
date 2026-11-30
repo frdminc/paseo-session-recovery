@@ -38,6 +38,25 @@ describe("Claude 네이티브 Goal 기록", () => {
     expect(readClaudeGoal(lines(), sessionId, false).reading.state).toBe("unknown");
     expect(readClaudeGoal(lines(goal, { ...event("incomplete", "goal-1", { met: true }), parentUuid: undefined }), sessionId).reading.state).toBe("unknown");
   });
+  it("reads the Claude Code 2.1.332 goal_status shapes", () => {
+    // [attachment fields, expected state, tokens]; text is invented.
+    const shapes: [Record<string, unknown>, string, number | null][] = [
+      [{ met: false, sentinel: true }, "active", null],
+      [{ met: false, sentinel: undefined, reason: "Not yet" }, "active", null],
+      [{ met: true, sentinel: undefined, reason: "Verified", iterations: 3, durationMs: 1200, tokens: 900 }, "complete", 900],
+      [{ met: true, sentinel: true }, "cleared", null],
+      [{ met: false, sentinel: undefined, failed: true, reason: "Impossible", tokens: 5 }, "cleared", 5],
+    ];
+    for (const [patch, state, tokens] of shapes) expect(readClaudeGoal(lines(event("g", null, patch)), sessionId)).toMatchObject({ tokensUsed: tokens, reading: { state } });
+  });
+  it("treats a root inside a truncated tail as a complete chain", () => {
+    // Compaction starts a new root; the logical parent is not in the file.
+    const boundary = { type: "system", subtype: "compact_boundary", sessionId, uuid: "boundary", parentUuid: null, logicalParentUuid: "gone" };
+    const after = { type: "user", sessionId, uuid: "next", parentUuid: "boundary" };
+    expect(readClaudeGoal(lines(boundary, after), sessionId, false).reading).toMatchObject({ state: "cleared", evidence: false });
+    expect(readClaudeGoal(lines(boundary, event("again", "boundary")), sessionId, false).reading.state).toBe("active");
+    expect(readClaudeGoal(lines(after), sessionId, false).reading.state).toBe("unknown");
+  });
   it("다른 네이티브 세션과 malformed 상태를 목표로 읽지 않는다", () => {
     expect(readClaudeGoal(lines({ ...event(), sessionId: "other" }), sessionId).objective).toBeNull();
     for (const patch of [{ met: "false" }, { condition: "" }, { condition: "x".repeat(4001) }, { failed: "true" }]) {
@@ -71,6 +90,16 @@ describe("Claude 목표 조회와 변경", () => {
     expect(await reader.details(agent)).toMatchObject({ objective: "Original fixture" });
     expect(await readFile(path, "utf8")).toBe(before); expect((await lstat(path)).mtimeMs).toBe(info.mtimeMs);
     expect(await reader.details({ ...agent, provider: "codex" })).toBeNull();
+  });
+  it("reads only the tail of a transcript over 8 MiB, for custom providers too", async () => {
+    await writeFile(join(home, "config.json"), JSON.stringify({ agents: { providers: { "claude-mcp-fixture": { extends: "claude", env: { CLAUDE_CONFIG_DIR: join(home, "claude") } } } } }));
+    const custom = { ...agent, provider: "claude-mcp-fixture" };
+    const filler = { type: "user", sessionId, uuid: "filler", parentUuid: null, message: { content: "x".repeat(9 * 1024 * 1024) } };
+    await writeFile(path, lines(filler, event("late", "filler")));
+    expect(await reader.details(custom)).toMatchObject({ objective: "Original fixture", reading: { state: "active" } });
+    // The chain leaves the window without a goal: unverifiable, not "no goal".
+    await writeFile(path, lines(filler, { type: "user", sessionId, uuid: "next", parentUuid: "filler" }));
+    expect((await reader.details(custom))?.reading.state).toBe("unknown");
   });
   it("하나의 네이티브 전송 후 같은 세션의 새로운 Goal 기록을 확인한다", async () => {
     const before = (await reader.details(agent))!;

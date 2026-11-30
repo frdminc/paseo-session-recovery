@@ -1,5 +1,6 @@
 import type { PaseoAgent } from "@getpaseo/client";
 import { createHash } from "node:crypto";
+import { constants } from "node:fs";
 import { lstat, open, readFile, readdir, realpath } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
@@ -62,7 +63,10 @@ export function readClaudeGoal(text: string, sessionId: string, complete = true)
     }
     head = entry.parentUuid as string | null;
   }
-  return complete ? empty({ state: "cleared", key: null, evidence: false, source: "claude" }) : empty();
+  // Reaching a root (a new conversation or a compaction boundary) proves the
+  // current chain holds no goal, even when only the tail of the file was read:
+  // Claude re-records an active goal after compaction.
+  return nodes.size || complete ? empty({ state: "cleared", key: null, evidence: false, source: "claude" }) : empty();
 }
 
 export class ClaudeGoals {
@@ -111,7 +115,7 @@ export class ClaudeGoals {
       while (this.paths.size > 4) { const oldest = this.paths.keys().next().value!; this.paths.delete(oldest); this.snapshots.delete(oldest); }
       const signature = [path, before.dev, before.ino, before.size, before.mtimeNs, before.ctimeNs].join(":");
       const cached = this.snapshots.get(key); if (cached?.signature === signature) return cached.value;
-      const file = await open(path, "r");
+      const file = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
       try {
         const info = await file.stat({ bigint: true });
         if (info.ino !== before.ino || info.dev !== before.dev) return empty();
