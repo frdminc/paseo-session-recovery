@@ -173,13 +173,12 @@ export async function openLocalHost(configuredHome: string, parentPid = process.
   const antigravityGoals = new AntigravityGoals(home);
   const ompGoals = new OmpGoals();
   // Asking for commands must not load a closed session.
-  const advertisesGoal = (source: GoalSource) => async (agent: PaseoAgent) => {
+  const piGoals = new PiGoals(home, async (agent) => {
     if (agent.status !== "idle" && agent.status !== "running") return false;
     const result = await driver.listCommands(agent.id).catch(() => null);
-    return !!result && !result.error && nativeGoalCommand(result.commands, source);
-  };
-  const piGoals = new PiGoals(home, advertisesGoal("pi"));
-  const hermesGoals = new HermesGoals(home, advertisesGoal("hermes"));
+    return !!result && !result.error && nativeGoalCommand(result.commands, "pi");
+  });
+  const hermesGoals = new HermesGoals(home);
   const devinGoals = new DevinGoals(home, async input => await driver.invokePluginRpc("session-recovery", DEVIN_GOAL_RPC, input) as DevinNativeOutput);
   const ompNativeGoals = new OmpNativeGoals(async (input) => await driver.invokePluginRpc("session-recovery", OMP_GOAL_RPC, input) as OmpNativeOutput);
   const ompDetails = async (agent: PaseoAgent): Promise<GoalDetails | null> => {

@@ -32,17 +32,14 @@ export function piGoalCommand(objective: string, tokenBudget: number | null): st
   return match?.index === 0 && match[1] === String(tokenBudget) && args.slice(match[0].length).trim() === text ? `/goal ${args}` : null;
 }
 
-// Hermes reads these as goal control: the whole text for the first set, and the
-// first word for the second. `/goal -- <text>` keeps such text as an objective.
-const hermesControl = /^(--|status|show|pause|resume|continue|unpause|clear|stop|done|unwait)$/i;
-const hermesVerbs = new Set(["--", "status", "show", "pause", "resume", "continue", "unpause", "unwait", "wait", "gate", "draft"]);
+// Hermes reads these as goal control when they are the whole text.
+const hermesControl = /^(--|status|show|pause|resume|continue|unpause|clear|stop|done|unwait|subgoals)$/i;
 // Hermes joins an objective's lines into one, and moves "field: value" lines into
 // a completion contract. One line keeps the saved objective predictable.
 export function normalizeHermesObjective(objective: string): string { return objective.split(/[\r\n\u2028\u2029]+/).map((line) => line.trim()).filter(Boolean).join(" "); }
-export function hermesGoalCommand(objective: string): string {
-  const text = normalizeHermesObjective(objective);
-  return hermesVerbs.has(text.split(/\s+/, 1)[0].toLowerCase()) ? `/goal -- ${text}` : `/goal ${text}`;
-}
+// After `--` Hermes stores the text as the goal, whatever its first word. Hermes
+// versions differ in which first words are commands, so every edit uses it.
+export function hermesGoalCommand(objective: string): string { return `/goal -- ${normalizeHermesObjective(objective)}`; }
 
 export function goalObjectiveError(objective: string, source: GoalEditorSource | null = null): string | null {
   const text = objective.trim();

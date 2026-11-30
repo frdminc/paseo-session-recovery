@@ -16,7 +16,7 @@ const open = (path: string): DatabaseSync => new (process.getBuiltinModule("node
 describe("Hermes goal records", () => {
   it("reads an active goal and ignores newer fields", () => {
     expect(read({ subgoals: ["extra"], contract: { outcome: "x" }, gates: [], waiting_on_pid: 7, future: { nested: true } })).toMatchObject({
-      objective: "Original fixture", tokenBudget: null, tokensUsed: null, reading: { state: "active", source: "hermes", evidence: true, nativeContinuation: false } });
+      objective: "Original fixture", tokenBudget: null, tokensUsed: null, reading: { state: "active", source: "hermes", evidence: true, nativeContinuation: true } });
   });
   it.each([
     ["paused", "user-paused", "paused"], ["paused", "cancelled", "paused"], ["paused", null, "paused"],
@@ -28,10 +28,13 @@ describe("Hermes goal records", () => {
   it("keeps no objective for a cleared goal", () => {
     expect(read({ status: "cleared" })).toMatchObject({ objective: null, reading: { state: "cleared", key: null, evidence: true } });
   });
-  it("revises on progress, state, objective, and replacement", () => {
+  it("claims native continuation for an active goal only", () => {
+    for (const status of ["paused", "done", "cleared", "blocked"]) expect(read({ status }).reading.nativeContinuation).toBe(false);
+  });
+  it("revises on state, pause reason, objective, budget, and replacement but not on progress", () => {
     const first = read().revision;
-    for (const change of [{ turns_used: 2 }, { max_turns: 30 }, { status: "paused" }, { goal: "Other fixture" }, { created_at: 9 }]) expect(read(change).revision).not.toBe(first);
-    expect(read({ last_turn_at: 99, last_reason: "noise" }).revision).toBe(first);
+    for (const change of [{ max_turns: 30 }, { status: "paused" }, { paused_reason: "user-paused" }, { goal: "Other fixture" }, { created_at: 9 }]) expect(read(change).revision).not.toBe(first);
+    expect(read({ turns_used: 2, last_turn_at: 99, last_reason: "noise" }).revision).toBe(first);
     expect(readHermesGoal(JSON.stringify(stored()), "other").revision).not.toBe(first);
   });
   it.each([{ status: "blocked" }, { status: 1 }, { goal: "  " }, { goal: 5 }, { goal: "x".repeat(128_001) }, { turns_used: -1 }, { turns_used: "1" }, { turns_used: 1.5 }, { max_turns: 0 }, { max_turns: null }])("rejects %o", (change) => {
@@ -83,14 +86,11 @@ describe("Hermes identity and configuration", () => {
 });
 
 describe("Hermes goal text", () => {
-  it.each(["status", "show", "Pause", "resume", "continue", "unpause", "clear", "stop", "done", "unwait", "--", "/goal x", "/subgoal x", "bad\u0000text", "bad\u001btext", " ", "x".repeat(16_001)])("rejects %j", (text) => {
+  it.each(["status", "show", "Pause", "resume", "continue", "unpause", "clear", "stop", "done", "unwait", "subgoals", "--", "/goal x", "/subgoal x", "bad\u0000text", "bad\u001btext", " ", "x".repeat(16_001)])("rejects %j", (text) => {
     expect(goalObjectiveError(text, "hermes")).not.toBeNull();
   });
-  it("escapes objectives that start with a control word", () => {
-    for (const text of ["pause the fixture job", "Status page", "wait for the build", "gate the release", "draft a note", "resume parsing", "-- flag"]) {
-      expect(goalObjectiveError(text, "hermes")).toBeNull(); expect(hermesGoalCommand(text)).toBe(`/goal -- ${text}`);
-    }
-    for (const text of ["Clear the fixture queue", "stop the fixture service", "Ship it"]) expect(hermesGoalCommand(text)).toBe(`/goal ${text}`);
+  it.each(["Add retry logic to the uploader", "remove all", "subgoals list", "pause the fixture job", "Status page", "wait for the build", "gate the release", "draft a note", "-- flag", "Ship it"])("always sends %j as goal text", (text) => {
+    expect(goalObjectiveError(text, "hermes")).toBeNull(); expect(hermesGoalCommand(text)).toBe(`/goal -- ${text}`);
   });
   it("joins lines the way Hermes does", () => {
     expect(normalizeHermesObjective("  First line \r\n\n  second third ")).toBe("First line second third");
@@ -98,8 +98,7 @@ describe("Hermes goal text", () => {
 });
 
 describe("Hermes goal database and controls", () => {
-  let home: string, data: string, path: string, supported: boolean, reader: HermesGoals, agent: PaseoAgent;
-  const supports = vi.fn(async () => supported);
+  let home: string, data: string, path: string, reader: HermesGoals, agent: PaseoAgent;
   const put = (db: DatabaseSync, value: unknown, id = session) => db.prepare("INSERT OR REPLACE INTO state_meta VALUES (?, ?)").run(`goal:${id}`, typeof value === "string" ? value : JSON.stringify(value));
   const create = (journal = "WAL", target = path) => {
     const db = open(target); db.exec(`PRAGMA journal_mode=${journal}; CREATE TABLE state_meta(key TEXT PRIMARY KEY, value TEXT)`); return db;
@@ -109,9 +108,9 @@ describe("Hermes goal database and controls", () => {
   const details = async () => (await reader.details(agent))!;
   beforeEach(async () => {
     home = await mkdtemp(join(tmpdir(), "recovery-hermes-test-")); data = join(home, "hermes data?#"); await mkdir(data);
-    path = join(data, "state.db"); supported = true; supports.mockClear();
+    path = join(data, "state.db");
     await writeFile(join(home, "config.json"), JSON.stringify({ agents: { providers: { "hermes-fixture": { extends: "hermes" } } } }));
-    reader = new HermesGoals(home, supports, data);
+    reader = new HermesGoals(home, data);
     agent = { id: "fixture", provider: "hermes", status: "idle", persistence: { sessionId: session } } as unknown as PaseoAgent;
   });
   afterEach(async () => { await rm(home, { recursive: true, force: true }); });
@@ -187,13 +186,21 @@ describe("Hermes goal database and controls", () => {
     expect((await reader.details({ ...agent, provider: "hermes-fixture" }))!.objective).toBe("Configured fixture");
     expect((await details()).reading.state).toBe("cleared");
   });
-  it("claims native continuation only for an active goal with the advertised command", async () => {
-    seed(); supported = false;
-    expect((await details()).reading.nativeContinuation).toBe(false);
-    supported = true;
-    expect((await details()).reading.nativeContinuation).toBe(true);
-    write(stored({ status: "paused" })); supports.mockClear();
-    expect((await details()).reading.nativeContinuation).toBe(false); expect(supports).not.toHaveBeenCalled();
+  it("reads a value up to the byte limit and nothing larger", async () => {
+    // Two-byte characters: the limit counts stored bytes, not characters.
+    const sized = (bytes: number) => { const spare = bytes - Buffer.byteLength(JSON.stringify(stored({ padding: "" }))); return JSON.stringify(stored({ padding: "\u00e9".repeat(spare >> 1) + "x".repeat(spare % 2) })); };
+    expect(Buffer.byteLength(sized(262_144))).toBe(262_144);
+    seed(sized(262_144));
+    expect((await details()).reading.state).toBe("active");
+    write(sized(262_145));
+    expect((await details()).reading).toMatchObject({ state: "unknown", nativeContinuation: false });
+  });
+  it("keeps a pause ticket valid while turns advance", async () => {
+    seed(); const before = await details();
+    write(stored({ turns_used: 7 }));
+    const send = vi.fn(async () => write(stored({ status: "paused", paused_reason: "user-paused", turns_used: 7 })));
+    expect(await reader.control(agent, before.revision, "pause", () => {}, send)).toMatchObject({ state: "paused" });
+    expect(send).toHaveBeenCalledOnce();
   });
 
   const check = () => {};

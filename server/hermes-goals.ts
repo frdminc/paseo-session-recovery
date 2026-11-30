@@ -67,10 +67,13 @@ export function readHermesGoal(raw: string, sessionId: string): GoalDetails {
   const state: GoalState = g.status === "active" ? "active" : g.status === "done" ? "complete" : g.status === "cleared" ? "cleared"
     : g.status !== "paused" ? "unknown" : typeof g.paused_reason === "string" && budgetPause.test(g.paused_reason) ? "limited" : "paused";
   if (state === "unknown") return empty();
-  const revision = hash(JSON.stringify([sessionId, objective, state, g.turns_used ?? null, g.max_turns ?? null, g.created_at ?? null]));
+  // A running goal's turn count is left out so that it cannot stale a Pause ticket.
+  const revision = hash(JSON.stringify([sessionId, objective, g.status, g.paused_reason ?? null, g.max_turns ?? null, g.created_at ?? null]));
   // Hermes keeps the text of a cleared goal; it is no longer the current one.
   if (state === "cleared") return { ...empty("cleared", true), revision };
-  return { reading: { state, key: hash(objective), evidence: true, source: "hermes", nativeContinuation: false }, objective, revision, tokenBudget: null, tokensUsed: null };
+  // Hermes owns every active goal, here or in another Hermes client. Paseo never
+  // adds a continuation prompt, even if this session's /goal cannot be verified.
+  return { reading: { state, key: hash(objective), evidence: true, source: "hermes", nativeContinuation: state === "active" }, objective, revision, tokenBudget: null, tokensUsed: null };
 }
 
 function stat(path: string): BigIntStats | null {
@@ -92,8 +95,10 @@ function query(path: string, sessionId: string, immutable: boolean): { value: un
   const url = pathToFileURL(path); if (immutable) url.searchParams.set("immutable", "1");
   const db = new sqlite.DatabaseSync(immutable ? url : path, { readOnly: true });
   try {
-    db.exec("PRAGMA busy_timeout = 500");
-    const row = db.prepare("SELECT value FROM state_meta WHERE key = ?").get(`goal:${sessionId}`);
+    // Reads are synchronous, so wait only briefly for a writer.
+    db.exec("PRAGMA busy_timeout = 100");
+    // An oversized value stays in SQLite and reads as null, which is unknown.
+    const row = db.prepare(`SELECT CASE WHEN length(CAST(value AS BLOB)) <= ${maxValue} THEN value END AS value, length(CAST(value AS BLOB)) AS byte_len FROM state_meta WHERE key = ?`).get(`goal:${sessionId}`);
     return row ? { value: row.value } : null;
   } catch (e) {
     if (e instanceof Error && /^no such table: state_meta$/.test(e.message)) return null;
@@ -105,8 +110,7 @@ interface Snapshot { signature: string; value: GoalDetails }
 export class HermesGoals {
   private snapshots = new Map<string, Snapshot>();
   private pending = new Map<string, Promise<GoalDetails | null>>();
-  // `supportsCommand` confirms that this session advertises Hermes's own /goal.
-  constructor(private readonly home: string, private readonly supportsCommand: (agent: PaseoAgent) => Promise<boolean>, private readonly inheritedHome = process.env.HERMES_HOME) {}
+  constructor(private readonly home: string, private readonly inheritedHome = process.env.HERMES_HOME) {}
   // null means "not a Hermes session".
   details(agent: PaseoAgent): Promise<GoalDetails | null> {
     const key = JSON.stringify([agent.id, agent.provider, agent.persistence?.sessionId, hermesSessionId(agent), agent.status]);
@@ -122,10 +126,7 @@ export class HermesGoals {
     if (!agent.persistence?.sessionId && agent.persistence?.metadata?.pluginProviderPersistence === undefined) return empty("cleared", false);
     const sessionId = hermesSessionId(agent), home = hermesHome(config, agent.provider, this.inheritedHome);
     if (!sessionId || !home) return empty();
-    const value = this.read(join(home, "state.db"), sessionId);
-    // An older Hermes without /goal has no loop of its own to continue.
-    if (value.reading.state !== "active" || !await this.supportsCommand(agent)) return value;
-    return { ...value, reading: { ...value.reading, nativeContinuation: true } };
+    return this.read(join(home, "state.db"), sessionId);
   }
   private read(path: string, sessionId: string): GoalDetails {
     const key = JSON.stringify([path, sessionId]);

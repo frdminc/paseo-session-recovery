@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DaemonClient } from "@getpaseo/client/internal/daemon-client";
@@ -253,6 +253,21 @@ describe("Hermes goal commands", () => {
     await expect(act("resume")).rejects.toThrow(/receipts/);
     receipts = true; f.commands.mockResolvedValue({ agentId: "fixture", error: null, requestId: "fixture", commands: [{ name: "goal", kind: "command", description: "Custom goal", argumentHint: "" }] });
     await expect(act("resume")).rejects.toThrow(/commands are unavailable/); expect(f.send).not.toHaveBeenCalled();
+  });
+  it.each(["rejects", "errors", "omits the goal command"])("keeps an active goal Hermes's own when the command list %s", async (failure) => {
+    const f = fixture(); f.details.mockRestore();
+    const data = join(home, "hermes-data"); await mkdir(data);
+    const db = new (process.getBuiltinModule("node:sqlite").DatabaseSync)(join(data, "state.db"));
+    try {
+      db.exec("CREATE TABLE state_meta(key TEXT PRIMARY KEY, value TEXT)");
+      db.prepare("INSERT INTO state_meta VALUES (?, ?)").run("goal:00000000-0000-4000-8000-000000000001", JSON.stringify({ goal: "Stored fixture", status: "active" }));
+    } finally { db.close(); }
+    await writeFile(join(home, "config.json"), JSON.stringify({ agents: { providers: { hermes: { env: { HERMES_HOME: data } } } } }));
+    if (failure === "rejects") f.commands.mockRejectedValue(new Error("fixture failure"));
+    else f.commands.mockResolvedValue({ agentId: "fixture", error: failure === "errors" ? "fixture failure" : null, requestId: "fixture", commands: [] });
+    host = await openLocalHost(home, process.pid);
+    expect(await host.goal!("fixture", { allowTimeline: false })).toMatchObject({ state: "active", source: "hermes", nativeContinuation: true });
+    await expect(act("pause")).rejects.toThrow(/unavailable|fixture failure/); expect(f.send).not.toHaveBeenCalled();
   });
   const edit = async (submitted = vi.fn()) => host!.editGoal!("fixture", "native", "Edited fixture", (await host!.fetch("fixture"))!, () => {}, "owned-edit", submitted);
   it("replaces an idle goal with the adapter's command and never during a turn", async () => {

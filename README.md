@@ -62,7 +62,7 @@ Press the goal preview to edit its text in place. In a native Codex, OpenCode Go
 | Pi (pi-goal) | **Replace & start** sends `/goal clear`, confirms it, then sends `/goal [--tokens N] <objective>`. The token budget is kept; usage and timer reset. |
 | Claude Code | **Replace & start** sends native `/goal <condition>` and immediately starts a turn. Claude replaces the condition and resets its goal timer, evaluated turn count, and token-spend baseline. Claude exposes no separate goal token budget. |
 | Antigravity | **Replace & start** sends native `/goal <objective>` and immediately starts a turn as a new goal. Its timer and continuation count reset. |
-| Hermes | **Replace & start** sends native `/goal <objective>` and starts a turn as a new goal. Its turn count resets, and its subgoals, gates, and completion contract are dropped. Line breaks become spaces. |
+| Hermes | **Replace & start** sends native `/goal -- <objective>` and starts a turn as a new goal. Its turn count resets, and its subgoals, gates, and completion contract are dropped. Line breaks become spaces. |
 
 OpenCode, Claude, Antigravity, Pi, and Hermes edits require an idle session because their native commands start work. Completed goals, unavailable state, pending approvals, and uncertain delivery are read-only. Controls remain visible but disabled while waiting for an eligible idle session. The reason and Reload are shown directly in the editor. Provider limits are enforced by the native command, not by a second UI usage check. The editor checks the native result and never retries an unconfirmed edit automatically. OpenCode and Claude conditions are limited to 4,000 characters; Codex, Antigravity, and Hermes allow 16,000 in this editor.
 
@@ -92,9 +92,9 @@ Hermes sessions (including custom providers that extend `hermes`) read the goal 
 
 Pause, Resume, and Replace & start need a session that advertises Hermes's own `/goal` command over ACP, which not every Hermes release does. Without it, the controls report that goal commands are unavailable and send nothing; a stored goal can still be read.
 
-Pause and Resume send `/goal pause` and `/goal resume`. Resume is offered only while the session is idle; Hermes restarts the turn count when it resumes. Pausing during a running turn may interrupt it. A goal that spent its turn budget shows as limited and has no Resume button; `/goal resume` typed in the chat grants a new budget. A goal that Hermes judged unachievable shows as paused. There is no Clear button; use `/goal clear` in the chat. An objective that begins with a Hermes goal verb is sent as `/goal -- <objective>`, and one that is only a control word is rejected.
+Pause and Resume send `/goal pause` and `/goal resume`. Resume is offered only while the session is idle; Hermes restarts the turn count when it resumes. Pausing during a running turn may interrupt it. A goal that spent its turn budget shows as limited and has no Resume button; `/goal resume` typed in the chat grants a new budget. A goal that Hermes judged unachievable shows as paused. There is no Clear button; use `/goal clear` in the chat. Replace & start always sends `/goal -- <objective>`, so the first word of an objective is never read as a command; an objective that is only a control word is rejected.
 
-Hermes continues an active goal inside its turn. Selecting extra continuation never sends Hermes a follow-up prompt: a goal that stays active after its turn stops, because of an interruption, an empty reply, a restart, or a Hermes wait condition, is left for review.
+Hermes owns the continuation of an active goal and works on it inside its turn. Selecting extra continuation never sends Hermes a follow-up prompt, whether or not the session advertises `/goal`: a goal that stays active after its turn stops, because of an interruption, an empty reply, a restart, or a Hermes wait condition, is left for review.
 
 ## Goal continuation
 

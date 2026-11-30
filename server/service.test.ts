@@ -1,7 +1,12 @@
 import { describe, expect, it, vi } from "vitest";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import type { PaseoAgent } from "@getpaseo/client";
 import { preferences, statusInput } from "../shared/contracts";
 import { emptyState, HOUR, holdIds, stateSchema, type Agent, type SavedState, type Workspace } from "../shared/model";
 import type { RecoveryHost } from "./host";
+import { HermesGoals } from "./hermes-goals";
 import { RecoveryService, type RecoveryEvent } from "./service";
 import { RecoveryError } from "./store";
 import type { GoalReading } from "./goals";
@@ -1701,5 +1706,40 @@ describe("Hermes goals", () => {
     expect(await f.service.goalControl("session", true)).toMatchObject({ note: expect.stringContaining("Hermes continues") });
     f.idle(); await f.event(completed("turn-1")); await f.service.scanNow(); f.advance(HOUR); await f.service.scanNow();
     expect(f.send).not.toHaveBeenCalled(); expect(f.controlGoal).not.toHaveBeenCalled();
+  });
+  // The reading comes from the real reader on an invented database.
+  async function storedReading() {
+    const data = await mkdtemp(join(tmpdir(), "recovery-hermes-service-test-"));
+    try {
+      const db = new (process.getBuiltinModule("node:sqlite").DatabaseSync)(join(data, "state.db"));
+      try {
+        db.exec("CREATE TABLE state_meta(key TEXT PRIMARY KEY, value TEXT)");
+        db.prepare("INSERT INTO state_meta VALUES (?, ?)").run("goal:00000000-0000-4000-8000-000000000001", JSON.stringify({ goal: "Stored fixture", status: "active" }));
+      } finally { db.close(); }
+      const agent = { id: "session", provider: "hermes", status: "idle", persistence: { sessionId: "00000000-0000-4000-8000-000000000001" } } as unknown as PaseoAgent;
+      return (await new HermesGoals(data, data).details(agent))!.reading;
+    } finally { await rm(data, { recursive: true, force: true }); }
+  }
+  const unlisted = [["fails", async (): Promise<boolean> => { throw new Error("fixture command list failure"); }], ["omits the goal command", async () => false]] as const;
+  async function continuing(options: Record<string, unknown>, supports: () => Promise<boolean>) {
+    const f = fixture({ continueGoals: true, goalDelaySeconds: 30, ...options }), active = await storedReading();
+    f.a.provider = "hermes"; f.a.sessionId = "native-fixture"; f.supportsGoalCommand.mockImplementation(supports);
+    f.setGoal(active); f.setDetails({ reading: active, objective: "Stored fixture", revision: "native", tokenBudget: null, tokensUsed: null });
+    await f.track(); await f.service.watchGoal("session", active.key!); f.idle();
+    return f;
+  }
+  it.each(unlisted)("sends no goal continuation when the command list %s", async (_name, supports) => {
+    const f = await continuing({}, supports);
+    await f.event(completed("turn-1")); await f.service.scanNow(); f.advance(HOUR); await f.service.scanNow(); f.advance(HOUR); await f.service.scanNow();
+    expect(f.saved.records.session.goal).toMatchObject({ state: "active", attempts: 0 });
+    expect(f.send).not.toHaveBeenCalled(); expect(f.controlGoal).not.toHaveBeenCalled();
+  });
+  it.each(unlisted)("sends nothing after an interrupted turn when the command list %s", async (_name, supports) => {
+    const f = await continuing({ recoverInterruptedGoals: true }, supports);
+    await f.event({ kind: "end", turnId: "turn-1", outcome: { kind: "failed", error: { code: "server_overloaded" } } } as Event);
+    expect(f.saved.records.session.goalInterruption).toBeDefined();
+    f.advance(HOUR); await f.service.scanNow();
+    expect(f.saved.records.session).toMatchObject({ phase: "review", reason: "goal_check" });
+    expect(f.send).not.toHaveBeenCalled(); expect(f.resumeBlockedGoal).not.toHaveBeenCalled(); expect(f.controlGoal).not.toHaveBeenCalled();
   });
 });
