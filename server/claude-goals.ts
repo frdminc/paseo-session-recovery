@@ -62,7 +62,10 @@ export function readClaudeGoal(text: string, sessionId: string, complete = true)
     }
     head = entry.parentUuid as string | null;
   }
-  return complete ? empty({ state: "cleared", key: null, evidence: false, source: "claude" }) : empty();
+  // Reaching a root (a new conversation or a compaction boundary) proves the
+  // current chain holds no goal, even when only the tail of the file was read:
+  // Claude re-records an active goal after compaction.
+  return nodes.size || complete ? empty({ state: "cleared", key: null, evidence: false, source: "claude" }) : empty();
 }
 
 export class ClaudeGoals {
