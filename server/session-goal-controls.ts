@@ -10,8 +10,9 @@ interface SessionControl {
 }
 // Claude has no native /goal pause or /goal resume command: those words would
 // replace the objective. Use the owning session's interrupt and normal prompt.
-// The same execution controls serve explicit OMP requests that never became a
-// native GoalRuntime. Never clear a goal, edit JSONL, or start a second provider.
+// The same execution controls serve Antigravity, where any /goal text starts a
+// new goal, and explicit OMP requests that never became a native GoalRuntime.
+// Never clear a goal, edit JSONL, or start a second provider.
 export async function controlSessionGoal(io: SessionControl): Promise<GoalReading> {
   const stable = ["id", "provider", "workspaceId", "parentId", "sessionId", "lastUserMessageAt", "modeId"] as const;
   const verify = (a: Agent | null) => {

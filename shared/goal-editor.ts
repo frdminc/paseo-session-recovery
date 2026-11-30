@@ -2,11 +2,11 @@ import { defineRpc } from "@getpaseo/plugin";
 import { z } from "zod";
 
 export const MAX_GOAL_LENGTH = 16_000;
-export type GoalEditorSource = "codex" | "opencode" | "claude" | "omp" | "devin" | "pi";
+export type GoalEditorSource = "codex" | "opencode" | "claude" | "omp" | "devin" | "pi" | "antigravity";
 export function goalLengthLimit(source: GoalEditorSource | null): number { return source === "opencode" || source === "claude" ? 4000 : MAX_GOAL_LENGTH; }
 export const goalEditorSchema = z.object({
   id: z.string(), title: z.string(), provider: z.string(), supported: z.boolean(),
-  source: z.enum(["codex", "opencode", "claude", "omp", "devin", "pi"]).nullable().default(null),
+  source: z.enum(["codex", "opencode", "claude", "omp", "devin", "pi", "antigravity"]).nullable().default(null),
   objective: z.string().nullable(), state: z.enum(["active", "paused", "blocked", "limited", "complete", "cleared", "unknown"]),
   tokenBudget: z.number().finite().nonnegative().nullable(), tokensUsed: z.number().finite().nonnegative().nullable(),
   ticket: z.string().nullable(), note: z.string().nullable(),
@@ -41,6 +41,11 @@ export function goalObjectiveError(objective: string, source: GoalEditorSource |
   if (source === "pi") {
     if (/^(status|pause|resume|clear|statusbar( (toggle|on|off))?)$/i.test(text)) return "This text is a Pi goal control command. Use a complete objective sentence instead.";
     return piBudgetFlag.test(text) ? "Pi reads --tokens as a budget flag. Remove it from the objective." : null;
+  }
+  if (source === "antigravity") {
+    // Antigravity has no goal control words: any argument becomes the objective.
+    if (/^(\/goal|clear|stop|cancel|pause|resume)$/i.test(text)) return "This text looks like a goal control command. Use a complete objective sentence instead.";
+    return /<\/?USER_REQUEST>|\/goal is a \[Slash Command\]/.test(text) ? "This text contains Antigravity's own prompt markup. Remove it from the objective." : null;
   }
   // These are control commands in Paseo's native Codex /goal parser.
   if (/^(pause|resume|clear)$/i.test(text)) return "This text is a native goal control command. Use a complete objective sentence instead.";

@@ -212,7 +212,7 @@ describe("일시 장애와 데몬 종료 뒤 선택한 Goal 복구", () => {
   });
 });
 describe("목표 미리보기와 명시적인 네이티브 제어", () => {
-  async function controls(source: "codex" | "opencode" | "claude" | "omp" | "devin" = "codex", state: GoalReading["state"] = "active") {
+  async function controls(source: "antigravity" | "codex" | "opencode" | "claude" | "omp" | "devin" = "codex", state: GoalReading["state"] = "active") {
     const f = fixture({ enabled: false, continueGoals: false }); f.a.provider = source; f.a.sessionId = "native-fixture"; f.idle();
     const reading: GoalReading = { state, key: "original-goal", evidence: true, source };
     f.setGoal(reading); f.setDetails({ reading, objective: "Private fixture objective", revision: "native-revision", tokenBudget: 100, tokensUsed: 3 });
@@ -443,7 +443,7 @@ describe("목표 미리보기와 명시적인 네이티브 제어", () => {
     if (source === "timeline") expect(view.ticket).toBeNull();
     expect(f.controlGoal).not.toHaveBeenCalled();
   });
-  it.each(["claude", "omp"] as const)("%s 목표의 Pause와 Resume은 실행 상태를 따르고 읽기만으로 작업을 시작하지 않는다", async (source) => {
+  it.each(["claude", "omp", "antigravity"] as const)("%s 목표의 Pause와 Resume은 실행 상태를 따르고 읽기만으로 작업을 시작하지 않는다", async (source) => {
     const f = await controls(); f.a.provider = source;
     f.setDetails({ reading: { state: "active", key: "original-goal", evidence: true, source }, objective: "Fixture", revision: "native", tokenBudget: null, tokensUsed: null, sessionControls: true });
     let view = await f.service.readGoalEditor("session");
@@ -604,14 +604,14 @@ describe("명시적인 Goal 편집", () => {
     expect(await f.service.readGoalEditor("session")).toMatchObject({ supported: false, ticket: null });
     expect(f.goal).not.toHaveBeenCalled(); expect(f.editGoal).not.toHaveBeenCalled();
   });
-  it.each(["opencode", "claude"] as const)("%s의 확인된 네이티브 목표만 편집하며 턴 실행 중에는 기다린다", async (source) => {
+  it.each(["opencode", "claude", "antigravity"] as const)("%s의 확인된 네이티브 목표만 편집하며 턴 실행 중에는 기다린다", async (source) => {
     const f = await editor(); f.a.provider = source;
     const reading: GoalReading = { state: "active", key: "provider-goal", evidence: true, source };
-    f.setDetails({ reading, objective: "Original fixture", revision: "provider-revision", tokenBudget: source === "claude" ? null : 100, tokensUsed: null });
+    f.setDetails({ reading, objective: "Original fixture", revision: "provider-revision", tokenBudget: source === "opencode" ? 100 : null, tokensUsed: null });
     let view = await f.service.readGoalEditor("session");
     expect(view).toMatchObject({ supported: true, source, objective: "Original fixture", ticket: expect.any(String) });
     expect(f.supportsGoalCommand).not.toHaveBeenCalled();
-    expect(view.note).toContain(source === "claude" ? "resets its goal timer" : "preserves turn/token/time budgets");
+    expect(view.note).toContain({ claude: "resets its goal timer", opencode: "preserves turn/token/time budgets", antigravity: "continuation count reset" }[source]);
     f.a.status = "running"; f.a.activeTurn = "current-turn";
     view = await f.service.readGoalEditor("session"); expect(view.ticket).toBeNull(); expect(view.note).toContain("Wait");
     expect(f.editGoal).not.toHaveBeenCalled();
@@ -1247,7 +1247,7 @@ describe("goal continuation", () => {
   });
 });
 describe("restart recovery", () => {
-  async function selectedRecovery(source: "codex" | "omp" | "claude" = "codex") {
+  async function selectedRecovery(source: "codex" | "omp" | "claude" | "antigravity" = "codex") {
     const f = fixture({ continueGoals: true, goalDelaySeconds: 30 }); f.a.provider = source; f.a.sessionId = "original-thread";
     const reading: GoalReading = { state: "active", key: "selected-objective", evidence: true, source,
       ...(source !== "codex" ? { nativeContinuation: true } : {}) };
@@ -1257,7 +1257,7 @@ describe("restart recovery", () => {
     Object.assign(f.hosts.at(-1)!, { connection, reconnectSession: reconnect });
     return Object.assign(f, { connection, reconnect, reading });
   }
-  it.each(["codex", "omp", "claude"] as const)("선택한 %s Goal의 소유 연결을 먼저 복원하고 같은 스캔에 메시지나 Goal 명령을 보내지 않는다", async (source) => {
+  it.each(["codex", "omp", "claude", "antigravity"] as const)("선택한 %s Goal의 소유 연결을 먼저 복원하고 같은 스캔에 메시지나 Goal 명령을 보내지 않는다", async (source) => {
     const f = await selectedRecovery(source); f.advance(60_000);
     await f.service.scanNow();
     expect(f.reconnect).toHaveBeenCalledOnce(); expect(f.send).not.toHaveBeenCalled(); expect(f.controlGoal).not.toHaveBeenCalled();
@@ -1276,7 +1276,7 @@ describe("restart recovery", () => {
     expect(f.saved.records.session).toMatchObject({ phase: "watching", turnId: "native-turn" });
     expect(f.reconnect).toHaveBeenCalledOnce(); expect(f.send).not.toHaveBeenCalled();
   });
-  it.each(["codex", "claude"] as const)("%s 재연결 후 실제로 쉬고 있을 때만 별도 유예시간 뒤 이어간다", async (source) => {
+  it.each(["codex", "claude", "antigravity"] as const)("%s 재연결 후 실제로 쉬고 있을 때만 별도 유예시간 뒤 이어간다", async (source) => {
     const f = await selectedRecovery(source); f.advance(60_000); await f.service.scanNow();
     await f.service.scanNow(); f.advance(29_999); await f.service.scanNow(); expect(f.send).not.toHaveBeenCalled();
     f.advance(1); await f.service.scanNow(); await f.service.scanNow();
@@ -1609,5 +1609,45 @@ describe("Pi goal commands and their turn events", () => {
     });
     await expect(f.service.editGoal({ ticket: view.ticket!, objective: "Edited objective" })).rejects.toThrow(/session changed/);
     await seen;
+  });
+});
+
+describe("Antigravity goals", () => {
+  const active: GoalReading = { state: "active", key: "agy-goal", evidence: true, source: "antigravity", nativeContinuation: true };
+  async function selected(options: Record<string, unknown> = {}) {
+    const f = fixture({ continueGoals: true, goalDelaySeconds: 30, ...options }); f.a.provider = "antigravity"; f.a.sessionId = "native-fixture";
+    f.setGoal(active); await f.track(); await f.service.watchGoal("session", active.key!);
+    const end = async () => { f.idle(); await f.event({ kind: "end", turnId: "turn-1", outcome: { kind: "completed" } } as Omit<RecoveryEvent, "agent">); await f.service.scanNow(); };
+    return Object.assign(f, { end });
+  }
+  it("follows up once only after the observed turn stopped and the delay passed", async () => {
+    const f = await selected(); f.advance(HOUR); await f.service.scanNow(); expect(f.send).not.toHaveBeenCalled();
+    await f.end(); f.advance(29_999); await f.service.scanNow(); expect(f.send).not.toHaveBeenCalled();
+    f.advance(1); await f.service.scanNow(); await f.service.scanNow();
+    expect(f.send).toHaveBeenCalledOnce(); expect(f.send.mock.calls[0][1]).not.toMatch(/\/goal/i);
+    expect(f.saved.records.session.goal).toMatchObject({ attempts: 1 }); expect(f.controlGoal).not.toHaveBeenCalled();
+  });
+  it("waits while a native continuation recorded after the turn end is unanswered", async () => {
+    const f = await selected(); await f.end();
+    f.setGoal({ ...active, pendingContinuationAt: epoch + HOUR });
+    for (let n = 0; n < 3; n++) { f.advance(30_000); await f.service.scanNow(); }
+    expect(f.send).not.toHaveBeenCalled(); expect(f.saved.records.session).toMatchObject({ phase: "scheduled", goal: { attempts: 0 } });
+    f.setGoal(active); f.advance(30_000); await f.service.scanNow(); expect(f.send).toHaveBeenCalledOnce();
+  });
+  it("follows up after a continuation that the observed turn end already passed", async () => {
+    const f = await selected(); await f.end();
+    f.setGoal({ ...active, pendingContinuationAt: epoch - 2_000 });
+    f.advance(30_000); await f.service.scanNow(); expect(f.send).toHaveBeenCalledOnce();
+  });
+  it.each(["complete", "cleared", "unknown"] as const)("never follows up on a %s goal", async (state) => {
+    const f = await selected(); await f.end(); f.setGoal({ ...active, state, nativeContinuation: false });
+    f.advance(HOUR); await f.service.scanNow(); f.advance(HOUR); await f.service.scanNow(); expect(f.send).not.toHaveBeenCalled();
+  });
+  it("does not continue after Pause", async () => {
+    const f = await selected(); f.setDetails({ reading: active, objective: "Fixture", revision: "native", tokenBudget: null, tokensUsed: null, sessionControls: true });
+    const view = await f.service.readGoalEditor("session"); expect(view).toMatchObject({ action: "pause", ticket: null });
+    f.controlGoal.mockImplementationOnce(async (_id, _revision, _action, _expected, check, _messageId, submitted) => { check(); submitted(); f.idle(); return active; });
+    await f.service.actOnGoal({ ticket: view.actionTicket! }); f.advance(HOUR); await f.service.scanNow();
+    expect(f.saved.records.session).toMatchObject({ phase: "stopped", reason: "user_stop", goal: { selectedKey: null } }); expect(f.send).not.toHaveBeenCalled();
   });
 });

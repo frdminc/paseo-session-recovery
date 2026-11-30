@@ -16,6 +16,7 @@ import type { GoalAction } from "../shared/goal-actions";
 import { CodexGoals } from "./codex-goals";
 import { OpenCodeGoals } from "./opencode-goals";
 import { ClaudeGoals } from "./claude-goals";
+import { AntigravityGoals } from "./antigravity-goals";
 import { DevinGoals, DEVIN_GOAL_RPC, type DevinNativeOutput } from "./devin-native-goals";
 import { OmpGoals } from "./omp-goals";
 import { PiGoals } from "./pi-goals";
@@ -62,11 +63,12 @@ export function nativeGoalCommand(commands: readonly { name: string; kind?: stri
     omp: [],
     devin: ["Set a goal the agent keeps working on until it is done"],
     pi: ["Set, view, pause, resume, clear, or configure a long-running goal"],
+    antigravity: ["Run until the specified goal is completely finished."],
   };
   return commands.some((command) => command.name === "goal" && command.kind === (source === "claude" ? "skill" : "command") && descriptions[source].includes(command.description));
 }
 function checkGoalSession(current: Agent | null, expected: Agent, stage: "initial" | "final", idleOnly = false): asserts current is Agent {
-  // Codex updates can run during a turn; OpenCode/Claude commands require idle.
+  // Codex updates can run during a turn; OpenCode/Claude/Antigravity commands require idle.
   // Presentation metadata can change during lookup. Lifecycle guards still
   // protect stops, approvals and new turns.
   const stable = ["id", "provider", "workspaceId", "parentId", "sessionId", "lastUserMessageAt", "modeId"] as const;
@@ -165,6 +167,7 @@ export async function openLocalHost(configuredHome: string, parentPid = process.
   const codexGoals = new CodexGoals(home);
   const openCodeGoals = new OpenCodeGoals(home);
   const claudeGoals = new ClaudeGoals(home);
+  const antigravityGoals = new AntigravityGoals(home);
   const ompGoals = new OmpGoals();
   // Asking for commands must not load a closed session.
   const piGoals = new PiGoals(home, async (agent) => {
@@ -244,6 +247,8 @@ export async function openLocalHost(configuredHome: string, parentPid = process.
         if (!agent) return { state: "unknown", key: null, evidence: true };
         const devin = await devinGoals.details(agent); await check();
         if (devin) return devin.reading;
+        const antigravity = await antigravityGoals.details(agent); await check();
+        if (antigravity) return antigravity.reading;
         const openCode = await openCodeGoals.read(agent);
         await check();
         if (openCode) return openCode;
@@ -280,7 +285,7 @@ export async function openLocalHost(configuredHome: string, parentPid = process.
         await check();
         const agent = (await paseo.agents.ref(id).refresh())?.agent;
         if (!agent) return null;
-        const details = await devinGoals.details(agent) ?? await ompDetails(agent) ?? await openCodeGoals.details(agent) ?? await claudeGoals.details(agent) ?? await piGoals.details(agent) ?? (agent.persistence?.sessionId ? await codexGoals.details(agent.provider, agent.persistence.sessionId) : null);
+        const details = await devinGoals.details(agent) ?? await antigravityGoals.details(agent) ?? await ompDetails(agent) ?? await openCodeGoals.details(agent) ?? await claudeGoals.details(agent) ?? await piGoals.details(agent) ?? (agent.persistence?.sessionId ? await codexGoals.details(agent.provider, agent.persistence.sessionId) : null);
         await check();
         return details ?? (options?.allowTimeline === false ? null : await timelineDetails(id));
       },
@@ -289,7 +294,7 @@ export async function openLocalHost(configuredHome: string, parentPid = process.
         const agent = (await paseo.agents.ref(id).refresh())?.agent;
         checkGoalSession(agent ? metadata(agent) : null, expected, "initial");
         if (!agent?.persistence?.sessionId) throw new RecoveryError("The session's saved history is unavailable.");
-        const details = await devinGoals.details(agent) ?? await ompDetails(agent) ?? await openCodeGoals.details(agent) ?? await claudeGoals.details(agent) ?? await piGoals.details(agent) ?? await codexGoals.details(agent.provider, agent.persistence.sessionId);
+        const details = await devinGoals.details(agent) ?? await antigravityGoals.details(agent) ?? await ompDetails(agent) ?? await openCodeGoals.details(agent) ?? await claudeGoals.details(agent) ?? await piGoals.details(agent) ?? await codexGoals.details(agent.provider, agent.persistence.sessionId);
         const source = details?.reading.source;
         if (details && source === "devin" && details.nativeControls) {
           const workspace = expected.workspaceId ? await paseo.workspaces.ref(expected.workspaceId).refresh() : null;
@@ -309,12 +314,12 @@ export async function openLocalHost(configuredHome: string, parentPid = process.
           }
           return ompNativeGoals.control(agent, revision, action, expected, guard, messageId, submitted);
         }
-        if (details?.sessionControls && source === "claude") {
+        if (details?.sessionControls && (source === "claude" || source === "antigravity")) {
           const workspace = expected.workspaceId ? await paseo.workspaces.ref(expected.workspaceId).refresh() : null;
           if (!workspace || workspace.archivingAt) throw new RecoveryError("This workspace is unavailable.");
           if (action === "resume" && driver.getLastServerInfoMessage()?.features?.agentRequestReceipts !== true) throw new RecoveryError("This daemon does not advertise durable message receipts.");
           return controlSessionGoal({ expected, revision, action, guard, submitted,
-            fetch: () => fetch(id), details: () => claudeGoals.details(agent),
+            fetch: () => fetch(id), details: () => source === "claude" ? claudeGoals.details(agent) : antigravityGoals.details(agent),
             pause: () => driver.cancelAgent(id), resume: async () => { await driver.sendAgentMessage(id, GOAL_PROMPT, { messageId, activeTurnBehavior: "steer" }); } });
         }
         if (source !== "codex" && source !== "opencode" && source !== "pi") throw new RecoveryError("This provider does not expose native pause and resume controls.");
@@ -343,7 +348,7 @@ export async function openLocalHost(configuredHome: string, parentPid = process.
         const agent = (await paseo.agents.ref(id).refresh())?.agent;
         checkGoalSession(agent ? metadata(agent) : null, expected, "initial");
         if (!agent?.persistence?.sessionId) throw new RecoveryError("The session's saved history is unavailable.");
-        const details = await openCodeGoals.details(agent) ?? await claudeGoals.details(agent) ?? await piGoals.details(agent) ?? await codexGoals.details(agent.provider, agent.persistence.sessionId);
+        const details = await antigravityGoals.details(agent) ?? await openCodeGoals.details(agent) ?? await claudeGoals.details(agent) ?? await piGoals.details(agent) ?? await codexGoals.details(agent.provider, agent.persistence.sessionId);
         const source = details?.reading.source;
         if (!source || source === "timeline" || source === "omp") throw new RecoveryError("This provider's native goal editor is unavailable.");
         const idleOnly = source !== "codex";
@@ -382,6 +387,7 @@ export async function openLocalHost(configuredHome: string, parentPid = process.
           return source === "opencode" ? await openCodeGoals.edit(agent, revision, objective, guard, send)
             : source === "claude" ? await claudeGoals.edit(agent, revision, objective, guard, send)
             : source === "pi" ? await piGoals.edit(agent, revision, objective, guard, send)
+            : source === "antigravity" ? await antigravityGoals.edit(agent, revision, objective, guard, send)
             : await codexGoals.edit(agent.provider, agent.persistence.sessionId, revision, objective, guard, send);
         } catch (error) { throw new RecoveryError(error instanceof Error ? error.message : "The provider could not confirm the goal edit. Reload before trying again."); }
       },

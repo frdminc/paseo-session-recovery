@@ -6,6 +6,7 @@ import { RecoveryError } from "./store";
 import { goalLengthLimit, editGoalInput, type GoalEditorSnapshot } from "../shared/goal-editor";
 import { actOnGoalRpc, type GoalAction } from "../shared/goal-actions";
 import { OmpGoalPreconditionError } from "./omp-native-goals";
+import { followsUpAfterStop, type GoalReading } from "./goals";
 
 interface HookAgent { id: string; title: string | null; provider: string; workspaceId: string | null; parentAgentId: string | null }
 export type RecoveryEvent =
@@ -17,7 +18,7 @@ export type RecoveryEvent =
 interface Ticket { id: string; revision: number; generation: number; expiresAt: number; fingerprint: string; prompt: string }
 interface NativeGoalResume { submitted: boolean; starts: number; pauseTurnId?: string; trackCompletion?: boolean; completedTurnId?: string; noTurnEnds?: boolean; priorTurnId?: string }
 interface GoalEditTicket { id: string; generation: number; changed: number; revision: string; expected: Agent; expiresAt: number; pi?: boolean }
-interface GoalActionTicket extends GoalEditTicket { action: GoalAction; source: "codex" | "opencode" | "claude" | "omp" | "devin" | "pi"; key: string; sessionControls?: boolean; reconnect?: boolean }
+interface GoalActionTicket extends GoalEditTicket { action: GoalAction; source: "codex" | "opencode" | "claude" | "omp" | "devin" | "pi" | "antigravity"; key: string; sessionControls?: boolean; reconnect?: boolean }
 // pi-goal's commands either start their own turn or start none at all.
 function piTurns(expected: Agent): Pick<NativeGoalResume, "trackCompletion" | "noTurnEnds" | "priorTurnId"> {
   return { trackCompletion: true, noTurnEnds: true, ...(expected.activeTurn ? { priorTurnId: expected.activeTurn } : {}) };
@@ -59,6 +60,8 @@ export class RecoveryService {
   private goalEditTickets = new Map<string, GoalEditTicket>();
   private goalActionTickets = new Map<string, GoalActionTicket>();
   private editorReads = new Map<string, Promise<GoalEditorSnapshot>>();
+  private turnEnds = new Map<string, number>();
+  private connectedAt = 0;
   constructor(private readonly connect = openLocalHost, private readonly now = Date.now, private readonly automaticTimer = true) {}
   private enqueue<T>(work: () => Promise<T>, report = true): Promise<T> {
     const task = this.queue.then(work);
@@ -78,6 +81,12 @@ export class RecoveryService {
   private check(generation = this.generation): void {
     if (this.stopped || this.fatal || !this.validSettings || generation !== this.generation) throw new RecoveryError("Recovery was paused or settings changed. Refresh before trying again.");
   }
+  // A native continuation recorded after the turn ended means the provider is
+  // still driving this goal. Its timestamps have whole-second precision. After a
+  // restart, the connection time stands in for the unobserved turn end.
+  private continuationPending(id: string, reading: GoalReading): boolean {
+    return reading.pendingContinuationAt !== undefined && reading.pendingContinuationAt + 999 >= (this.turnEnds.get(id) ?? this.connectedAt);
+  }
   private async persist(): Promise<void> {
     if (!this.host) throw new RecoveryError("Recovery has not connected yet.");
     try { await this.host.store.save(this.saved); } catch (e) { this.fatal = true; throw e; }
@@ -94,7 +103,7 @@ export class RecoveryService {
     const host = await this.connect(this.settings.daemonHome);
     try {
       const saved = await host.store.load();
-      this.check(); this.host = host; this.saved = saved;
+      this.check(); this.host = host; this.saved = saved; this.connectedAt ||= this.now();
       if (saved.lastBoot && saved.lastBoot !== host.bootKey) {
         for (const r of Object.values(saved.records)) {
           if (!OPEN_PHASES.has(r.phase)) continue;
@@ -160,6 +169,7 @@ export class RecoveryService {
   observe(event: RecoveryEvent): Promise<void> {
     const at = this.now();
     this.changes.set(event.agent.id, (this.changes.get(event.agent.id) ?? 0) + 1);
+    if (event.kind === "end") this.turnEnds.set(event.agent.id, at);
     if (event.kind !== "start" && !(event.kind === "end" && event.outcome.kind === "completed")) this.goalReadBlocks.set(event.agent.id, this.changes.get(event.agent.id)!);
     // Providers can start goal work as the native resume/edit command is handled.
     // Other events and user actions still invalidate the pending operation.
@@ -399,7 +409,7 @@ export class RecoveryService {
     guard();
     // The native loop owns active OMP/OpenCode continuations. Reconnection is
     // enough to restore its owner; never add a prompt or renew a budget window.
-    if (!reconnect && reading.nativeContinuation && reading.source !== "claude") {
+    if (!reconnect && (reading.nativeContinuation && !followsUpAfterStop(reading.source) || this.continuationPending(r.id, reading))) {
       this.set(r, "review", "goal_check"); return;
     }
     if (!reconnect && reading.source === "omp") { this.review(r, "goal_unknown"); return; }
@@ -458,7 +468,7 @@ export class RecoveryService {
         if (manual) throw new RecoveryError("The goal changed after the preview. Check its latest state.");
         return;
       }
-      nativeContinuation = reading.nativeContinuation === true && reading.source !== "claude";
+      nativeContinuation = reading.nativeContinuation === true && !followsUpAfterStop(reading.source) || this.continuationPending(r.id, reading);
     }
     const result = await this.verified(r, host); guard();
     if (result.reason || !result.agent) {
@@ -715,6 +725,7 @@ export class RecoveryService {
       : nativeOmp ? "OMP's native Goal RPC controls this goal. Pause and Resume preserve its objective, budget, and usage. OMP does not support editing an existing goal."
       : "This OMP native goal is read-only. Its owning provider connection does not expose native goal commands."
       : source === "pi" ? "Replacing sends pi-goal's /goal clear, then /goal with the new objective. This starts a turn as a new goal: usage and timer reset, and the token budget is kept."
+      : source === "antigravity" ? "Replacing sends Antigravity's native /goal command and immediately starts a turn as a new goal: its timer and continuation count reset."
       : source === "claude" ? "Replacing uses Claude's native /goal command and immediately starts a turn. Claude resets its goal timer, evaluated turn count, and token-spend baseline. Existing session limits are unchanged."
       : source === "opencode" ? "Saving uses OpenCode's native /goal edit command and preserves turn/token/time budgets and history. OpenCode decides whether the edited goal can continue."
       : "Saving uses Codex's native /goal command and makes the edited goal active. Goal continuation must be selected again for the new objective.";
