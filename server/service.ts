@@ -17,12 +17,14 @@ export type RecoveryEvent =
   | { kind: "closed" | "archived"; agent: HookAgent };
 interface Ticket { id: string; revision: number; generation: number; expiresAt: number; fingerprint: string; prompt: string }
 interface NativeGoalResume { submitted: boolean; starts: number; pauseTurnId?: string; trackCompletion?: boolean; completedTurnId?: string; noTurnEnds?: boolean; priorTurnId?: string }
-interface GoalEditTicket { id: string; generation: number; changed: number; revision: string; expected: Agent; expiresAt: number; pi?: boolean }
-interface GoalActionTicket extends GoalEditTicket { action: GoalAction; source: "codex" | "opencode" | "claude" | "omp" | "devin" | "pi" | "antigravity"; key: string; sessionControls?: boolean; reconnect?: boolean }
+interface GoalEditTicket { id: string; generation: number; changed: number; revision: string; expected: Agent; expiresAt: number; pi?: boolean; hermes?: boolean }
+interface GoalActionTicket extends GoalEditTicket { action: GoalAction; source: "codex" | "opencode" | "claude" | "omp" | "devin" | "pi" | "antigravity" | "hermes"; key: string; sessionControls?: boolean; reconnect?: boolean }
 // pi-goal's commands either start their own turn or start none at all.
 function piTurns(expected: Agent): Pick<NativeGoalResume, "trackCompletion" | "noTurnEnds" | "priorTurnId"> {
   return { trackCompletion: true, noTurnEnds: true, ...(expected.activeTurn ? { priorTurnId: expected.activeTurn } : {}) };
 }
+// Paseo runs each Hermes command as its own turn, which may end at once.
+const hermesTurns: Pick<NativeGoalResume, "trackCompletion"> = { trackCompletion: true };
 function suspendedGoal(r: RecordEntry): boolean {
   return !r.goalInterruption && isSelectedGoal(r) && ["review", "stopped"].includes(r.phase) && ["goal_paused", "goal_blocked", "goal_limited", "goal_unknown"].includes(r.reason);
 }
@@ -666,7 +668,7 @@ export class RecoveryService {
     const sessionControls = details.sessionControls === true;
     const nativeOmp = source === "omp" && details.nativeControls === true;
     const nativeDevin = source === "devin" && details.nativeControls === true;
-    const controlsWhileBusy = source === "codex" || source === "pi" || nativeOmp && !details.nativeStart || nativeDevin;
+    const controlsWhileBusy = source === "codex" || source === "pi" || source === "hermes" || nativeOmp && !details.nativeStart || nativeDevin;
     Object.assign(view, { supported: true, source, sessionControls, nativeStart: details.nativeStart });
     if (details.reading.state === "unknown") return { ...view, note: "The current native goal could not be verified. Check its state in the conversation and reload." };
     if (!details.objective) return { ...view, note: source === "opencode" && !details.reading.modeId ? "Select the registered OpenCode Goal mode and set an objective with /goal <objective>." : "There is no current goal. Set one in the conversation with /goal <objective>." };
@@ -677,7 +679,7 @@ export class RecoveryService {
     if (reconnect) view.action = "resume";
     else if (nativeDevin) view.action = details.reading.state === "active" ? busy(a) && a.activeTurn ? "pause" : null : ["paused", "blocked"].includes(details.reading.state) ? "resume" : null;
     else if (sessionControls) view.action = busy(a) ? "pause" : "resume";
-    else if (source === "pi") view.action = details.reading.state === "active" ? "pause" : details.reading.state === "paused" && !busy(a) ? "resume" : null;
+    else if (source === "pi" || source === "hermes") view.action = details.reading.state === "active" ? "pause" : details.reading.state === "paused" && !busy(a) ? "resume" : null;
     else if (source === "codex" || source === "opencode" || nativeOmp) view.action = details.nativeStart ? "resume" : details.reading.state === "active" ? "pause" : "resume";
     const r = this.saved.records[id];
     if (reconnect && (!host.reconnectSession || !host.connection)) return { ...view, note: "Session reconnection is unavailable on this daemon." };
@@ -703,13 +705,13 @@ export class RecoveryService {
         current?.phase === "sending" || current?.expectingStart || !sessionControls && !controlsWhileBusy && busy(latest)) return { ...view, note: "The session changed. Reload to edit or control this goal." };
       expected = latest; ticketChanged = this.changes.get(id) ?? 0;
       if (nativeDevin) view.action = details.reading.state === "active" ? busy(latest) && latest.activeTurn ? "pause" : null : ["paused", "blocked"].includes(details.reading.state) && !busy(latest) ? "resume" : null;
-      if (source === "pi" && view.action === "resume" && busy(latest)) view.action = null;
+      if ((source === "pi" || source === "hermes") && view.action === "resume" && busy(latest)) view.action = null;
     }
     const ticket = source !== "omp" && source !== "devin" && (source === "codex" || !busy(expected)) ? randomUUID() : null, now = this.now();
     for (const [key, value] of this.goalEditTickets) if (value.expiresAt <= now) this.goalEditTickets.delete(key);
     if (this.goalEditTickets.size >= 100) this.goalEditTickets.delete(this.goalEditTickets.keys().next().value!);
-    if (ticket) this.goalEditTickets.set(ticket, { id, generation, changed: ticketChanged, revision: details.revision, expected, expiresAt: now + 300_000, ...(source === "pi" ? { pi: true } : {}) });
-    if ((source !== "pi" || view.action !== null) && (!nativeDevin || view.action !== null && (view.action === "pause" || !busy(expected))) && (source === "codex" || source === "opencode" || source === "pi" || nativeOmp || nativeDevin || sessionControls) && host.controlGoal && (!sessionControls || !busy(expected) || !!expected.activeTurn)) {
+    if (ticket) this.goalEditTickets.set(ticket, { id, generation, changed: ticketChanged, revision: details.revision, expected, expiresAt: now + 300_000, ...(source === "pi" ? { pi: true } : {}), ...(source === "hermes" ? { hermes: true } : {}) });
+    if ((source !== "pi" && source !== "hermes" || view.action !== null) && (!nativeDevin || view.action !== null && (view.action === "pause" || !busy(expected))) && (source === "codex" || source === "opencode" || source === "pi" || source === "hermes" || nativeOmp || nativeDevin || sessionControls) && host.controlGoal && (!sessionControls || !busy(expected) || !!expected.activeTurn)) {
       const action: GoalAction = nativeDevin ? view.action! : reconnect || details.nativeStart ? "resume" : sessionControls ? busy(expected) ? "pause" : "resume" : details.reading.state === "active" ? "pause" : "resume", actionTicket = randomUUID();
       for (const [key, value] of this.goalActionTickets) if (value.expiresAt <= now) this.goalActionTickets.delete(key);
       if (this.goalActionTickets.size >= 100) this.goalActionTickets.delete(this.goalActionTickets.keys().next().value!);
@@ -717,7 +719,7 @@ export class RecoveryService {
       Object.assign(view, { action, actionTicket, actionNote: details.nativeStart ? "Start registers this request as an OMP native goal. OMP then manages continuation."
         : reconnect ? "Reconnect this session and continue its existing goal."
         : sessionControls ? "Pause stops this turn. Resume continues the same goal."
-        : source === "pi" && action === "pause" && busy(expected) ? "Pause the goal. Sending the command may interrupt the current turn."
+        : (source === "pi" || source === "hermes") && action === "pause" && busy(expected) ? "Pause the goal. Sending the command may interrupt the current turn."
         : source === "opencode" && action === "resume" ? "OpenCode resume starts a new native turn, token, and time budget window. Review this before resuming."
         : action === "pause" ? "Pause the native goal's continuation. A current turn may finish before work stops." : "Resume the native goal using its existing limits." });
     }
@@ -725,6 +727,7 @@ export class RecoveryService {
       : nativeOmp ? "OMP's native Goal RPC controls this goal. Pause and Resume preserve its objective, budget, and usage. OMP does not support editing an existing goal."
       : "This OMP native goal is read-only. Its owning provider connection does not expose native goal commands."
       : source === "pi" ? "Replacing sends pi-goal's /goal clear, then /goal with the new objective. This starts a turn as a new goal: usage and timer reset, and the token budget is kept."
+      : source === "hermes" ? "Replacing sends Hermes's native /goal command and starts a turn as a new goal: its turn count resets, and its subgoals, gates, and completion contract are dropped."
       : source === "antigravity" ? "Replacing sends Antigravity's native /goal command and immediately starts a turn as a new goal: its timer and continuation count reset."
       : source === "claude" ? "Replacing uses Claude's native /goal command and immediately starts a turn. Claude resets its goal timer, evaluated turn count, and token-spend baseline. Existing session limits are unchanged."
       : source === "opencode" ? "Saving uses OpenCode's native /goal edit command and preserves turn/token/time budgets and history. OpenCode decides whether the edited goal can continue."
@@ -739,7 +742,7 @@ export class RecoveryService {
       if (!ticket || ticket.expiresAt <= this.now()) throw new RecoveryError("These goal controls expired. Reload before trying again.");
       if (ticket.source === "opencode" && ticket.action === "resume" && !ticket.reconnect && !parsed.confirmBudgetReset) throw new RecoveryError("Review and confirm OpenCode's new native budget window before resuming.");
       const { id, generation, changed } = ticket;
-      const native: NativeGoalResume = { submitted: false, starts: 0, ...(ticket.source === "pi" ? piTurns(ticket.expected) : {}), ...(ticket.source === "devin" ? { trackCompletion: true, ...(ticket.action === "pause" && ticket.expected.activeTurn ? { completedTurnId: ticket.expected.activeTurn } : {}) } : {}), ...((ticket.sessionControls || ticket.source === "pi") && ticket.action === "pause" && ticket.expected.activeTurn ? { pauseTurnId: ticket.expected.activeTurn } : {}) };
+      const native: NativeGoalResume = { submitted: false, starts: 0, ...(ticket.source === "pi" ? piTurns(ticket.expected) : {}), ...(ticket.source === "hermes" ? hermesTurns : {}), ...(ticket.source === "devin" ? { trackCompletion: true, ...(ticket.action === "pause" && ticket.expected.activeTurn ? { completedTurnId: ticket.expected.activeTurn } : {}) } : {}), ...((ticket.sessionControls || ticket.source === "pi" || ticket.source === "hermes") && ticket.action === "pause" && ticket.expected.activeTurn ? { pauseTurnId: ticket.expected.activeTurn } : {}) };
       const guard = () => { this.check(generation); if ((this.changes.get(id) ?? 0) !== changed + native.starts) throw new RecoveryError("The session changed. Reload its goal controls."); };
       guard(); const host = await this.ready(); guard();
       const previous = this.saved.records[id];
@@ -804,7 +807,7 @@ export class RecoveryService {
       this.check(ticket?.generation);
       if (!ticket || ticket.expiresAt <= this.now()) throw new RecoveryError("This goal editor expired. Reload the current goal before saving.");
       const { id, generation, changed } = ticket;
-      const nativeEdit: NativeGoalResume = { submitted: false, starts: 0, ...(ticket.pi ? piTurns(ticket.expected) : {}) };
+      const nativeEdit: NativeGoalResume = { submitted: false, starts: 0, ...(ticket.pi ? piTurns(ticket.expected) : {}), ...(ticket.hermes ? hermesTurns : {}) };
       const guard = () => { this.check(generation); if ((this.changes.get(id) ?? 0) !== changed + nativeEdit.starts) throw new RecoveryError("The session changed while you were editing. Reload the current goal before saving."); };
       guard(); const host = await this.ready(); guard();
       const r = this.saved.records[id];
@@ -860,12 +863,12 @@ export class RecoveryService {
         if ((this.changes.get(id) ?? 0) !== changed) { value.note = "The session changed while checking its goal. Try again."; return value; }
         if (preview) {
           value.objective = details?.objective ?? null; value.source = reading.source ?? null; value.nativeStart = details?.nativeStart === true;
-          value.nativeAction = reading.source === "pi" ? !reading.key ? null : reading.state === "active" ? "pause" : reading.state === "paused" ? "resume" : null : reading.source === "devin" ? details?.nativeControls && reading.key ? reading.state === "active" ? busy(a) && a.activeTurn ? "pause" : null : ["paused", "blocked"].includes(reading.state) ? "resume" : null : null : details?.nativeStart ? "resume" : details?.sessionControls && !!reading.key && ["active", "paused"].includes(reading.state) ? busy(a) ? "pause" : "resume" : (reading.source === "codex" || reading.source === "opencode" || reading.source === "omp" && details?.nativeControls) && !!reading.key
+          value.nativeAction = reading.source === "pi" || reading.source === "hermes" ? !reading.key ? null : reading.state === "active" ? "pause" : reading.state === "paused" ? "resume" : null : reading.source === "devin" ? details?.nativeControls && reading.key ? reading.state === "active" ? busy(a) && a.activeTurn ? "pause" : null : ["paused", "blocked"].includes(reading.state) ? "resume" : null : null : details?.nativeStart ? "resume" : details?.sessionControls && !!reading.key && ["active", "paused"].includes(reading.state) ? busy(a) ? "pause" : "resume" : (reading.source === "codex" || reading.source === "opencode" || reading.source === "omp" && details?.nativeControls) && !!reading.key
             ? reading.state === "active" ? "pause" : (reading.source === "omp" ? reading.state === "paused" : ["paused", "blocked", "limited"].includes(reading.state)) ? "resume" : null : null;
           value.nativeReconnect = value.nativeAction === "pause" && !details?.sessionControls && reading.state === "active" && a.status === "closed" && a.activeTurn == null;
           if (value.nativeReconnect) value.nativeAction = "resume";
           value.nativeActionReady = !this.saved.excluded.includes(id) && !r?.humanRequired && r?.reason !== "uncertain_send" && r?.phase !== "sending" && !r?.expectingStart &&
-            goalCommandReady(a) && (!value.nativeReconnect || !!host.reconnectSession && await host.connection?.(id) === "detached") && (reading.source === "devin" ? details?.nativeControls === true && (reading.state === "active" ? busy(a) && !!a.activeTurn : ["paused", "blocked"].includes(reading.state) && !busy(a)) : details?.sessionControls ? (a.activeTurn !== undefined || a.status === "closed") && (!busy(a) || !!a.activeTurn) : reading.source === "codex" || reading.source === "pi" && (reading.state === "active" || !busy(a)) || reading.source === "opencode" && !busy(a) || reading.source === "omp" && details?.nativeControls === true && (!details.nativeStart || !busy(a)));
+            goalCommandReady(a) && (!value.nativeReconnect || !!host.reconnectSession && await host.connection?.(id) === "detached") && (reading.source === "devin" ? details?.nativeControls === true && (reading.state === "active" ? busy(a) && !!a.activeTurn : ["paused", "blocked"].includes(reading.state) && !busy(a)) : details?.sessionControls ? (a.activeTurn !== undefined || a.status === "closed") && (!busy(a) || !!a.activeTurn) : reading.source === "codex" || (reading.source === "pi" || reading.source === "hermes") && (reading.state === "active" || !busy(a)) || reading.source === "opencode" && !busy(a) || reading.source === "omp" && details?.nativeControls === true && (!details.nativeStart || !busy(a)));
           value.nativeActionNote = value.nativeActionReady ? null
             : this.saved.excluded.includes(id) ? "This session is excluded from recovery."
             : r?.reason === "uncertain_send" ? "Previous command unconfirmed. Check the conversation."
@@ -897,6 +900,7 @@ export class RecoveryService {
           : snapshotOnly ? "Showing the last checked goal state. Automatic continuation verifies the current state again before sending."
           : needsNativeOmp ? "Use Start goal to register this request as an OMP native goal. Extra continuation does not start it."
           : reading.source === "pi" && value.state === "active" ? "pi-goal continues this goal after each turn. This toggle only follows up when the session stays idle."
+          : reading.source === "hermes" && value.state === "active" && reading.nativeContinuation ? "Hermes continues this goal itself. This toggle never sends an extra continuation prompt."
           : reading.source === "devin" ? "Devin manages native goal continuation. Paused or blocked goals require an explicit Resume; this toggle never sends an extra continuation prompt."
           : reading.source === "opencode" ? value.state === "active" ? reading.nativeContinuation ? "OpenCode is managing continuation. Paseo will not send an extra message while the native continuation or child-session guard is in effect."
             : "OpenCode also runs its own goal loop. This toggle controls Paseo's fallback continuation."

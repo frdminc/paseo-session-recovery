@@ -8,7 +8,7 @@ export interface PillAgent {
 }
 export interface PillRegistration { update(value: GoalControl | null): void; observe?(agent: PillAgent): void; remove(): void }
 interface Target { agent: PillAgent; nextCheck: number; fresh: boolean; revision: number; observed: string; mounts: number; pill?: PillRegistration }
-const goalProviders = new Set(["codex", "omp", "pi", "claude", "opencode", "antigravity"]);
+const goalProviders = new Set(["codex", "omp", "pi", "claude", "opencode", "antigravity", "hermes"]);
 function observation(agent: PillAgent): string {
   return JSON.stringify([agent.status, agent.activeTurn?.turnId, agent.provider, agent.currentModeId === undefined ? agent.runtimeInfo?.modeId : agent.currentModeId, agent.lastUserMessageAt, agent.persistence?.sessionId]);
 }

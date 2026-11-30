@@ -2,11 +2,11 @@ import { defineRpc } from "@getpaseo/plugin";
 import { z } from "zod";
 
 export const MAX_GOAL_LENGTH = 16_000;
-export type GoalEditorSource = "codex" | "opencode" | "claude" | "omp" | "devin" | "pi" | "antigravity";
+export type GoalEditorSource = "codex" | "opencode" | "claude" | "omp" | "devin" | "pi" | "antigravity" | "hermes";
 export function goalLengthLimit(source: GoalEditorSource | null): number { return source === "opencode" || source === "claude" ? 4000 : MAX_GOAL_LENGTH; }
 export const goalEditorSchema = z.object({
   id: z.string(), title: z.string(), provider: z.string(), supported: z.boolean(),
-  source: z.enum(["codex", "opencode", "claude", "omp", "devin", "pi", "antigravity"]).nullable().default(null),
+  source: z.enum(["codex", "opencode", "claude", "omp", "devin", "pi", "antigravity", "hermes"]).nullable().default(null),
   objective: z.string().nullable(), state: z.enum(["active", "paused", "blocked", "limited", "complete", "cleared", "unknown"]),
   tokenBudget: z.number().finite().nonnegative().nullable(), tokensUsed: z.number().finite().nonnegative().nullable(),
   ticket: z.string().nullable(), note: z.string().nullable(),
@@ -32,6 +32,15 @@ export function piGoalCommand(objective: string, tokenBudget: number | null): st
   return match?.index === 0 && match[1] === String(tokenBudget) && args.slice(match[0].length).trim() === text ? `/goal ${args}` : null;
 }
 
+// Hermes reads these as goal control when they are the whole text.
+const hermesControl = /^(--|status|show|pause|resume|continue|unpause|clear|stop|done|unwait|subgoals)$/i;
+// Hermes joins an objective's lines into one, and moves "field: value" lines into
+// a completion contract. One line keeps the saved objective predictable.
+export function normalizeHermesObjective(objective: string): string { return objective.split(/[\r\n\u2028\u2029]+/).map((line) => line.trim()).filter(Boolean).join(" "); }
+// After `--` Hermes stores the text as the goal, whatever its first word. Hermes
+// versions differ in which first words are commands, so every edit uses it.
+export function hermesGoalCommand(objective: string): string { return `/goal -- ${normalizeHermesObjective(objective)}`; }
+
 export function goalObjectiveError(objective: string, source: GoalEditorSource | null = null): string | null {
   const text = objective.trim();
   const limit = goalLengthLimit(source);
@@ -46,6 +55,10 @@ export function goalObjectiveError(objective: string, source: GoalEditorSource |
     // Antigravity has no goal control words: any argument becomes the objective.
     if (/^(\/goal|clear|stop|cancel|pause|resume)$/i.test(text)) return "This text looks like a goal control command. Use a complete objective sentence instead.";
     return /<\/?USER_REQUEST>|\/goal is a \[Slash Command\]/.test(text) ? "This text contains Antigravity's own prompt markup. Remove it from the objective." : null;
+  }
+  if (source === "hermes") {
+    if (/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f]/.test(text)) return "Remove control characters from the objective.";
+    return hermesControl.test(text) || /^\/(sub)?goal(\s|$)/i.test(text) ? "This text is a Hermes goal control command. Use a complete objective sentence instead." : null;
   }
   // These are control commands in Paseo's native Codex /goal parser.
   if (/^(pause|resume|clear)$/i.test(text)) return "This text is a native goal control command. Use a complete objective sentence instead.";
