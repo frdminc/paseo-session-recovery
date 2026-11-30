@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { readGoal, type GoalItem } from "./goals";
+import { followsUpAfterStop, readGoal, type GoalItem } from "./goals";
 
 const objective = "Finish the fixture and verify the result";
 function call(name: string, output: unknown, input: unknown = {}, status = "completed"): GoalItem {
@@ -64,5 +64,12 @@ describe("goal evidence in conversation history", () => {
   });
   it("treats a cleared structured goal as terminal", () => {
     expect(readGoal([call("get_goal", { goal: null })]).state).toBe("cleared");
+  });
+});
+
+describe("follow-up after a stopped turn", () => {
+  it("leaves Hermes continuation to its own loop", () => {
+    expect(followsUpAfterStop("hermes")).toBe(false);
+    for (const source of ["claude", "antigravity"] as const) expect(followsUpAfterStop(source)).toBe(true);
   });
 });

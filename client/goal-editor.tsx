@@ -75,7 +75,7 @@ function GoalEditor({ theme, layout, agentId: id, host, showPlayback = true, onC
   const showReload = !!id && (needsReload || result.isError || goal?.state === "unknown" || goal?.objective != null && !goal.ticket);
   const actions = (showPlayback && goal?.action && !dirty || goal?.ticket && dirty || showReload || dirty) && <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 8 }}>
     {showPlayback && goal?.action && !dirty && button(playback.isPending ? "Updating…" : goal.nativeStart ? "Start goal" : goal.action === "pause" ? "Pause" : "Resume", () => playback.mutate(goal), !goal.actionTicket || needsReload || result.isError)}
-    {goal?.ticket && dirty && button(save.isPending ? "Saving…" : goal.source === "claude" || goal.source === "pi" || goal.source === "antigravity" ? "Replace & start" : "Save", () => save.mutate(goal), !!validation || needsReload || result.isError, true)}
+    {goal?.ticket && dirty && button(save.isPending ? "Saving…" : goal.source === "claude" || goal.source === "pi" || goal.source === "antigravity" || goal.source === "hermes" ? "Replace & start" : "Save", () => save.mutate(goal), !!validation || needsReload || result.isError, true)}
     {showReload && button("Reload", () => dirty ? setConfirmReload(true) : reload())}
     {dirty && button("Discard", () => setDraft(null))}
   </View>;
@@ -95,6 +95,7 @@ function GoalEditor({ theme, layout, agentId: id, host, showPlayback = true, onC
     {goal?.source === "claude" && dirty && <Text style={muted}>Restarts the goal timer and usage.</Text>}
     {goal?.source === "antigravity" && dirty && <Text style={muted}>Restarts the goal timer and continuation count.</Text>}
     {goal?.source === "pi" && dirty && <Text style={muted}>Replaces the goal and restarts usage. The token budget is kept.</Text>}
+    {goal?.source === "hermes" && dirty && <Text style={muted}>Replaces the goal and restarts its turn count. Subgoals, gates, and the completion contract are dropped.</Text>}
     {showPlayback && goal?.sessionControls && goal.action && <Text style={muted}>Pause stops this turn. Resume continues the same goal.</Text>}
     {notice && <Text accessibilityRole="alert" style={normal}>{notice}</Text>}
     {actions}

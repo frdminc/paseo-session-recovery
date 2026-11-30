@@ -1651,3 +1651,55 @@ describe("Antigravity goals", () => {
     expect(f.saved.records.session).toMatchObject({ phase: "stopped", reason: "user_stop", goal: { selectedKey: null } }); expect(f.send).not.toHaveBeenCalled();
   });
 });
+
+describe("Hermes goals", () => {
+  type Event = Omit<RecoveryEvent, "agent">;
+  const started = (turnId: string) => ({ kind: "start", turnId }) as Event;
+  const completed = (turnId: string) => ({ kind: "end", turnId, outcome: { kind: "completed" } }) as Event;
+  const canceled = (turnId: string) => ({ kind: "end", turnId, outcome: { kind: "canceled", reason: "interrupted" } }) as Event;
+  const reading = (state: GoalReading["state"]): GoalReading => ({ state, key: "hermes-goal", evidence: true, source: "hermes", nativeContinuation: state === "active" });
+  async function hermes(state: GoalReading["state"] = "active", running = false) {
+    const f = fixture({ enabled: false, continueGoals: false }); f.a.provider = "hermes"; f.a.sessionId = "native-fixture"; f.idle();
+    f.setGoal(reading(state)); f.setDetails({ reading: reading(state), objective: "Fixture objective", revision: "native", tokenBudget: null, tokensUsed: null });
+    await f.service.configure(f.settings);
+    if (running) { f.a.status = "running"; f.a.activeTurn = "turn-1"; }
+    return f;
+  }
+  async function act(f: Awaited<ReturnType<typeof hermes>>, to: GoalReading["state"], events: Event[]) {
+    const view = await f.service.readGoalEditor("session"), seen: Promise<void>[] = [];
+    f.controlGoal.mockImplementationOnce(async (_id, _revision, _action, _expected, guard, _messageId, submitted) => {
+      submitted(); for (const event of events) { seen.push(f.event(event)); guard(); }
+      return reading(to);
+    });
+    try { return await f.service.actOnGoal({ ticket: view.actionTicket! }); } finally { await Promise.all(seen); }
+  }
+  it("offers pause, resume, and replacement from the native state", async () => {
+    const active = await hermes();
+    expect(await active.service.readGoalEditor("session")).toMatchObject({ source: "hermes", supported: true, action: "pause", actionTicket: expect.any(String), ticket: expect.any(String), note: expect.stringContaining("turn count resets") });
+    expect(await active.service.goalControl("session", true, false, true)).toMatchObject({ nativeAction: "pause", nativeActionReady: true });
+    expect(await (await hermes("paused")).service.readGoalEditor("session")).toMatchObject({ action: "resume", actionTicket: expect.any(String) });
+    const limited = await (await hermes("limited")).service.readGoalEditor("session");
+    expect(limited).toMatchObject({ action: null, actionTicket: null, ticket: expect.any(String) });
+  });
+  it("pauses during a turn but neither resumes nor edits until it ends", async () => {
+    expect(await (await hermes("active", true)).service.readGoalEditor("session")).toMatchObject({ action: "pause", actionTicket: expect.any(String), ticket: null, actionNote: expect.stringContaining("interrupt") });
+    expect(await (await hermes("paused", true)).service.readGoalEditor("session")).toMatchObject({ action: null, actionTicket: null, ticket: null });
+  });
+  it("accepts the command's own turn and the interruption of a paused turn", async () => {
+    const f = await hermes("active", true);
+    await expect(act(f, "paused", [canceled("turn-1"), started("command"), completed("command")])).resolves.toEqual({ ok: true });
+    expect(f.saved.records.session.reason).not.toBe("uncertain_send"); expect(f.send).not.toHaveBeenCalled();
+  });
+  it("accepts a resume that starts a continuation turn", async () => {
+    const f = await hermes("paused");
+    await expect(act(f, "active", [started("continuation")])).resolves.toEqual({ ok: true });
+    expect(f.saved.records.session.reason).not.toBe("uncertain_send"); expect(f.send).not.toHaveBeenCalled();
+  });
+  it("never sends a follow-up while Hermes owns an active goal", async () => {
+    const f = fixture({ continueGoals: true, goalDelaySeconds: 30 }); f.a.provider = "hermes"; f.a.sessionId = "native-fixture";
+    f.setGoal(reading("active")); await f.track(); await f.service.watchGoal("session", "hermes-goal");
+    expect(await f.service.goalControl("session", true)).toMatchObject({ note: expect.stringContaining("Hermes continues") });
+    f.idle(); await f.event(completed("turn-1")); await f.service.scanNow(); f.advance(HOUR); await f.service.scanNow();
+    expect(f.send).not.toHaveBeenCalled(); expect(f.controlGoal).not.toHaveBeenCalled();
+  });
+});
