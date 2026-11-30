@@ -5,18 +5,21 @@ import { join } from "node:path";
 import { DaemonClient } from "@getpaseo/client/internal/daemon-client";
 import { localEndpoint, workerIdentity, nativeGoalCommand, openLocalHost, type RecoveryHost } from "./host";
 import { PiGoals } from "./pi-goals";
+import { AntigravityGoals } from "./antigravity-goals";
+import { GOAL_PROMPT } from "../shared/contracts";
 
 describe("제공자의 네이티브 Goal 명령 식별", () => {
   const registrations = {
     codex: { name: "goal", kind: "command", description: "Set, pause, resume, or clear the agent's goal" },
     opencode: { name: "goal", kind: "command", description: "Set a session-scoped goal and auto-continue until complete." },
     claude: { name: "goal", kind: "skill", description: "Set a goal — keep working until the condition is met" },
+    antigravity: { name: "goal", kind: "command", description: "Run until the specified goal is completely finished." },
   };
-  it.each(["codex", "opencode", "claude"] as const)("%s의 실제 등록 정보와 일치해야 한다", (source) => {
+  it.each(["codex", "opencode", "claude", "antigravity"] as const)("%s의 실제 등록 정보와 일치해야 한다", (source) => {
     expect(nativeGoalCommand([registrations[source]], source)).toBe(true);
     expect(nativeGoalCommand([{ ...registrations[source], description: "Custom goal skill" }], source)).toBe(false);
     expect(nativeGoalCommand([{ ...registrations[source], kind: undefined }], source)).toBe(false);
-    for (const other of ["codex", "opencode", "claude"] as const) if (other !== source) expect(nativeGoalCommand([registrations[other]], source)).toBe(false);
+    for (const other of ["codex", "opencode", "claude", "antigravity"] as const) if (other !== source) expect(nativeGoalCommand([registrations[other]], source)).toBe(false);
   });
 });
 
@@ -123,5 +126,75 @@ describe("Pi goal commands", () => {
     expect(f.send).not.toHaveBeenCalled(); expect(submitted).not.toHaveBeenCalled();
     await expect(host.controlGoal!("fixture", "native", "pause", expected, () => {}, "owned-pause", submitted)).resolves.toMatchObject({ source: "pi" });
     expect(f.send).toHaveBeenCalledExactlyOnceWith("fixture", "/goal pause", { messageId: "owned-pause", activeTurnBehavior: "steer" });
+  });
+});
+
+describe("Antigravity goal commands", () => {
+  let home: string, host: RecoveryHost | undefined, receipts: boolean;
+  beforeEach(async () => {
+    home = await mkdtemp(join(tmpdir(), "recovery-agy-host-test-")); receipts = true;
+    await writeFile(join(home, "paseo.pid"), JSON.stringify({ pid: process.pid, startedAt: "2026-01-01T00:00:00Z", serverId: "agy-test", listen: "127.0.0.1:6767" }));
+    await writeFile(join(home, "local-credential"), "a".repeat(43));
+    vi.spyOn(DaemonClient.prototype, "connect").mockResolvedValue(undefined);
+    vi.spyOn(DaemonClient.prototype, "close").mockResolvedValue(undefined);
+    vi.spyOn(DaemonClient.prototype, "getConnectionState").mockReturnValue({ status: "connected" });
+    vi.spyOn(DaemonClient.prototype, "getLastServerInfoMessage").mockImplementation(() => ({ serverId: "agy-test", version: "0.12.0", features: { backgroundWorkspaces: true, agentRequestReceipts: receipts } }) as NonNullable<ReturnType<DaemonClient["getLastServerInfoMessage"]>>);
+    vi.spyOn(DaemonClient.prototype, "supportsBackgroundWorkspaces").mockReturnValue(true);
+    vi.spyOn(DaemonClient.prototype, "fetchWorkspaces").mockResolvedValue({ requestId: "test", entries: [{ id: "space", archivingAt: null }], pageInfo: { hasMore: false, nextCursor: null } } as unknown as Awaited<ReturnType<DaemonClient["fetchWorkspaces"]>>);
+  });
+  afterEach(async () => { await host?.close(); host = undefined; vi.restoreAllMocks(); await rm(home, { recursive: true, force: true }); });
+
+  const reading = { state: "active" as const, key: "original", evidence: true, source: "antigravity" as const, nativeContinuation: true };
+  function fixture() {
+    const agent = { id: "fixture", title: "Fixture", provider: "antigravity", labels: {}, workspaceId: "space", persistence: { sessionId: "native-fixture" },
+      status: "idle", activeTurn: null as null | { turnId: string }, pendingPermissions: [], archivedAt: null, lastUserMessageAt: "2026-11-29T00:00:00.000Z" };
+    vi.spyOn(DaemonClient.prototype, "fetchAgent").mockImplementation(async () => ({ agent: structuredClone(agent), project: null }) as unknown as NonNullable<Awaited<ReturnType<DaemonClient["fetchAgent"]>>>);
+    const commands = vi.spyOn(DaemonClient.prototype, "listCommands").mockResolvedValue({ agentId: "fixture", error: null, requestId: "fixture",
+      commands: [{ name: "goal", kind: "command", description: "Run until the specified goal is completely finished.", argumentHint: "" }] });
+    const details = vi.spyOn(AntigravityGoals.prototype, "details").mockResolvedValue({ reading, objective: "Original fixture", revision: "native", tokenBudget: null, tokensUsed: null, sessionControls: true });
+    const running = () => { agent.status = "running"; agent.activeTurn = { turnId: "turn" }; };
+    const idle = () => { agent.status = "idle"; agent.activeTurn = null; };
+    const send = vi.spyOn(DaemonClient.prototype, "sendAgentMessage").mockImplementation(async () => { running(); return {} as unknown as Awaited<ReturnType<DaemonClient["sendAgentMessage"]>>; });
+    const cancel = vi.spyOn(DaemonClient.prototype, "cancelAgent").mockImplementation(async () => { idle(); });
+    return { agent, commands, details, send, cancel, running, idle };
+  }
+  const act = async (action: "pause" | "resume", submitted = vi.fn()) => host!.controlGoal!("fixture", "native", action, (await host!.fetch("fixture"))!, () => {}, `owned-${action}`, submitted);
+
+  it("reads the native goal for state and details", async () => {
+    fixture(); host = await openLocalHost(home, process.pid);
+    expect(await host.goal!("fixture", { allowTimeline: false })).toEqual(reading);
+    expect(await host.goalDetails!("fixture", { allowTimeline: false })).toMatchObject({ objective: "Original fixture", reading: { source: "antigravity" } });
+    expect(await host.supportsGoalCommand!("fixture", "antigravity")).toBe(true);
+  });
+  it("pauses by stopping the turn and resumes with a message that is not a goal command", async () => {
+    const f = fixture(); host = await openLocalHost(home, process.pid);
+    f.running(); await expect(act("pause")).resolves.toMatchObject({ source: "antigravity" });
+    expect(f.cancel).toHaveBeenCalledExactlyOnceWith("fixture"); expect(f.send).not.toHaveBeenCalled();
+    await expect(act("resume")).resolves.toMatchObject({ source: "antigravity" });
+    expect(f.send).toHaveBeenCalledExactlyOnceWith("fixture", GOAL_PROMPT, { messageId: "owned-resume", activeTurnBehavior: "steer" });
+    expect(f.send.mock.calls[0][1]).not.toMatch(/\/goal/i);
+  });
+  it("needs durable receipts to resume", async () => {
+    const f = fixture(); receipts = false; host = await openLocalHost(home, process.pid);
+    await expect(act("resume")).rejects.toThrow(/receipts/); expect(f.send).not.toHaveBeenCalled();
+  });
+  it("sends no command when the goal has no session controls", async () => {
+    const f = fixture(); f.details.mockResolvedValue({ reading: { ...reading, state: "unknown", key: null }, objective: null, revision: "", tokenBudget: null, tokensUsed: null });
+    host = await openLocalHost(home, process.pid);
+    await expect(act("resume")).rejects.toThrow(/native pause and resume/); expect(f.send).not.toHaveBeenCalled(); expect(f.cancel).not.toHaveBeenCalled();
+  });
+  const edit = async (submitted = vi.fn()) => host!.editGoal!("fixture", "native", " Edited fixture ", (await host!.fetch("fixture"))!, () => {}, "owned-edit", submitted);
+  it("replaces an idle goal with one native command", async () => {
+    const f = fixture(), submitted = vi.fn(); host = await openLocalHost(home, process.pid);
+    vi.spyOn(AntigravityGoals.prototype, "edit").mockImplementation(async (_agent, _revision, _objective, check, send) => { check(); await send(); return { ...reading, key: "edited" }; });
+    await expect(edit(submitted)).resolves.toMatchObject({ key: "edited" });
+    expect(f.send).toHaveBeenCalledExactlyOnceWith("fixture", "/goal Edited fixture", { messageId: "owned-edit", activeTurnBehavior: "steer" });
+    expect(submitted).toHaveBeenCalledOnce();
+  });
+  it("never replaces a goal during a turn or without the native command", async () => {
+    const f = fixture(); host = await openLocalHost(home, process.pid);
+    f.running(); await expect(edit()).rejects.toThrow(/session changed/);
+    f.idle(); f.commands.mockResolvedValue({ agentId: "fixture", error: null, requestId: "fixture", commands: [{ name: "goal", kind: "command", description: "Custom goal", argumentHint: "" }] });
+    await expect(edit()).rejects.toThrow(/commands are unavailable/); expect(f.send).not.toHaveBeenCalled();
   });
 });

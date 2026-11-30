@@ -1,8 +1,11 @@
 import { createHash } from "node:crypto";
 
 export type GoalState = "active" | "paused" | "blocked" | "limited" | "complete" | "cleared" | "unknown";
-export type GoalSource = "codex" | "opencode" | "claude" | "omp" | "devin" | "pi";
-export interface GoalReading { state: GoalState; key: string | null; evidence: boolean; modeId?: string; source?: GoalSource | "timeline"; nativeContinuation?: boolean; identity?: string }
+export type GoalSource = "codex" | "opencode" | "claude" | "omp" | "devin" | "pi" | "antigravity";
+export interface GoalReading { state: GoalState; key: string | null; evidence: boolean; modeId?: string; source?: GoalSource | "timeline"; nativeContinuation?: boolean; identity?: string; pendingContinuationAt?: number }
+// These providers continue a goal inside a turn. Once the turn has stopped, a
+// selected goal may still receive one delayed follow-up.
+export function followsUpAfterStop(source: GoalReading["source"]): boolean { return source === "claude" || source === "antigravity"; }
 export interface GoalDetails {
   reading: GoalReading; objective: string | null; revision: string;
   identity?: string;
