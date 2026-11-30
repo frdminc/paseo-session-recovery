@@ -15,9 +15,13 @@ export type RecoveryEvent =
   | { kind: "resolution"; agent: HookAgent; requestId: string; allowed: boolean }
   | { kind: "closed" | "archived"; agent: HookAgent };
 interface Ticket { id: string; revision: number; generation: number; expiresAt: number; fingerprint: string; prompt: string }
-interface NativeGoalResume { submitted: boolean; starts: number; pauseTurnId?: string; trackCompletion?: boolean; completedTurnId?: string }
-interface GoalEditTicket { id: string; generation: number; changed: number; revision: string; expected: Agent; expiresAt: number; trackCompletion?: boolean }
+interface NativeGoalResume { submitted: boolean; starts: number; pauseTurnId?: string; trackCompletion?: boolean; completedTurnId?: string; noTurnEnds?: boolean; priorTurnId?: string }
+interface GoalEditTicket { id: string; generation: number; changed: number; revision: string; expected: Agent; expiresAt: number; pi?: boolean }
 interface GoalActionTicket extends GoalEditTicket { action: GoalAction; source: "codex" | "opencode" | "claude" | "omp" | "devin" | "pi"; key: string; sessionControls?: boolean; reconnect?: boolean }
+// pi-goal's commands either start their own turn or start none at all.
+function piTurns(expected: Agent): Pick<NativeGoalResume, "trackCompletion" | "noTurnEnds" | "priorTurnId"> {
+  return { trackCompletion: true, noTurnEnds: true, ...(expected.activeTurn ? { priorTurnId: expected.activeTurn } : {}) };
+}
 function suspendedGoal(r: RecordEntry): boolean {
   return !r.goalInterruption && isSelectedGoal(r) && ["review", "stopped"].includes(r.phase) && ["goal_paused", "goal_blocked", "goal_limited", "goal_unknown"].includes(r.reason);
 }
@@ -166,6 +170,9 @@ export class RecoveryService {
     }
     if (event.kind === "end" && event.outcome.kind === "completed" && resuming?.submitted && resuming.completedTurnId === event.turnId) {
       resuming.starts++; delete resuming.completedTurnId;
+    } else if (event.kind === "end" && event.outcome.kind === "completed" && resuming?.submitted && resuming.noTurnEnds && event.turnId && event.turnId !== resuming.priorTurnId) {
+      // A command that starts no model turn reports only its completion.
+      resuming.starts++;
     }
     if (event.kind === "end" && event.outcome.kind === "canceled" && resuming?.submitted && resuming.pauseTurnId && event.turnId === resuming.pauseTurnId && /^(interrupted|user_stop|canceled)$/i.test(event.outcome.reason)) {
       resuming.starts++; delete resuming.pauseTurnId;
@@ -660,7 +667,7 @@ export class RecoveryService {
     if (reconnect) view.action = "resume";
     else if (nativeDevin) view.action = details.reading.state === "active" ? busy(a) && a.activeTurn ? "pause" : null : ["paused", "blocked"].includes(details.reading.state) ? "resume" : null;
     else if (sessionControls) view.action = busy(a) ? "pause" : "resume";
-    else if (source === "pi") view.action = details.reading.state === "active" ? "pause" : details.reading.state === "paused" ? "resume" : null;
+    else if (source === "pi") view.action = details.reading.state === "active" ? "pause" : details.reading.state === "paused" && !busy(a) ? "resume" : null;
     else if (source === "codex" || source === "opencode" || nativeOmp) view.action = details.nativeStart ? "resume" : details.reading.state === "active" ? "pause" : "resume";
     const r = this.saved.records[id];
     if (reconnect && (!host.reconnectSession || !host.connection)) return { ...view, note: "Session reconnection is unavailable on this daemon." };
@@ -686,11 +693,12 @@ export class RecoveryService {
         current?.phase === "sending" || current?.expectingStart || !sessionControls && !controlsWhileBusy && busy(latest)) return { ...view, note: "The session changed. Reload to edit or control this goal." };
       expected = latest; ticketChanged = this.changes.get(id) ?? 0;
       if (nativeDevin) view.action = details.reading.state === "active" ? busy(latest) && latest.activeTurn ? "pause" : null : ["paused", "blocked"].includes(details.reading.state) && !busy(latest) ? "resume" : null;
+      if (source === "pi" && view.action === "resume" && busy(latest)) view.action = null;
     }
     const ticket = source !== "omp" && source !== "devin" && (source === "codex" || !busy(expected)) ? randomUUID() : null, now = this.now();
     for (const [key, value] of this.goalEditTickets) if (value.expiresAt <= now) this.goalEditTickets.delete(key);
     if (this.goalEditTickets.size >= 100) this.goalEditTickets.delete(this.goalEditTickets.keys().next().value!);
-    if (ticket) this.goalEditTickets.set(ticket, { id, generation, changed: ticketChanged, revision: details.revision, expected, expiresAt: now + 300_000, ...(source === "pi" ? { trackCompletion: true } : {}) });
+    if (ticket) this.goalEditTickets.set(ticket, { id, generation, changed: ticketChanged, revision: details.revision, expected, expiresAt: now + 300_000, ...(source === "pi" ? { pi: true } : {}) });
     if ((source !== "pi" || view.action !== null) && (!nativeDevin || view.action !== null && (view.action === "pause" || !busy(expected))) && (source === "codex" || source === "opencode" || source === "pi" || nativeOmp || nativeDevin || sessionControls) && host.controlGoal && (!sessionControls || !busy(expected) || !!expected.activeTurn)) {
       const action: GoalAction = nativeDevin ? view.action! : reconnect || details.nativeStart ? "resume" : sessionControls ? busy(expected) ? "pause" : "resume" : details.reading.state === "active" ? "pause" : "resume", actionTicket = randomUUID();
       for (const [key, value] of this.goalActionTickets) if (value.expiresAt <= now) this.goalActionTickets.delete(key);
@@ -699,6 +707,7 @@ export class RecoveryService {
       Object.assign(view, { action, actionTicket, actionNote: details.nativeStart ? "Start registers this request as an OMP native goal. OMP then manages continuation."
         : reconnect ? "Reconnect this session and continue its existing goal."
         : sessionControls ? "Pause stops this turn. Resume continues the same goal."
+        : source === "pi" && action === "pause" && busy(expected) ? "Pause the goal. Sending the command may interrupt the current turn."
         : source === "opencode" && action === "resume" ? "OpenCode resume starts a new native turn, token, and time budget window. Review this before resuming."
         : action === "pause" ? "Pause the native goal's continuation. A current turn may finish before work stops." : "Resume the native goal using its existing limits." });
     }
@@ -719,7 +728,7 @@ export class RecoveryService {
       if (!ticket || ticket.expiresAt <= this.now()) throw new RecoveryError("These goal controls expired. Reload before trying again.");
       if (ticket.source === "opencode" && ticket.action === "resume" && !ticket.reconnect && !parsed.confirmBudgetReset) throw new RecoveryError("Review and confirm OpenCode's new native budget window before resuming.");
       const { id, generation, changed } = ticket;
-      const native: NativeGoalResume = { submitted: false, starts: 0, ...(ticket.source === "pi" ? { trackCompletion: true } : {}), ...(ticket.source === "devin" ? { trackCompletion: true, ...(ticket.action === "pause" && ticket.expected.activeTurn ? { completedTurnId: ticket.expected.activeTurn } : {}) } : {}), ...(ticket.sessionControls && ticket.action === "pause" && ticket.expected.activeTurn ? { pauseTurnId: ticket.expected.activeTurn } : {}) };
+      const native: NativeGoalResume = { submitted: false, starts: 0, ...(ticket.source === "pi" ? piTurns(ticket.expected) : {}), ...(ticket.source === "devin" ? { trackCompletion: true, ...(ticket.action === "pause" && ticket.expected.activeTurn ? { completedTurnId: ticket.expected.activeTurn } : {}) } : {}), ...((ticket.sessionControls || ticket.source === "pi") && ticket.action === "pause" && ticket.expected.activeTurn ? { pauseTurnId: ticket.expected.activeTurn } : {}) };
       const guard = () => { this.check(generation); if ((this.changes.get(id) ?? 0) !== changed + native.starts) throw new RecoveryError("The session changed. Reload its goal controls."); };
       guard(); const host = await this.ready(); guard();
       const previous = this.saved.records[id];
@@ -784,7 +793,7 @@ export class RecoveryService {
       this.check(ticket?.generation);
       if (!ticket || ticket.expiresAt <= this.now()) throw new RecoveryError("This goal editor expired. Reload the current goal before saving.");
       const { id, generation, changed } = ticket;
-      const nativeEdit: NativeGoalResume = { submitted: false, starts: 0, ...(ticket?.trackCompletion ? { trackCompletion: true } : {}) };
+      const nativeEdit: NativeGoalResume = { submitted: false, starts: 0, ...(ticket.pi ? piTurns(ticket.expected) : {}) };
       const guard = () => { this.check(generation); if ((this.changes.get(id) ?? 0) !== changed + nativeEdit.starts) throw new RecoveryError("The session changed while you were editing. Reload the current goal before saving."); };
       guard(); const host = await this.ready(); guard();
       const r = this.saved.records[id];
@@ -845,7 +854,7 @@ export class RecoveryService {
           value.nativeReconnect = value.nativeAction === "pause" && !details?.sessionControls && reading.state === "active" && a.status === "closed" && a.activeTurn == null;
           if (value.nativeReconnect) value.nativeAction = "resume";
           value.nativeActionReady = !this.saved.excluded.includes(id) && !r?.humanRequired && r?.reason !== "uncertain_send" && r?.phase !== "sending" && !r?.expectingStart &&
-            goalCommandReady(a) && (!value.nativeReconnect || !!host.reconnectSession && await host.connection?.(id) === "detached") && (reading.source === "devin" ? details?.nativeControls === true && (reading.state === "active" ? busy(a) && !!a.activeTurn : ["paused", "blocked"].includes(reading.state) && !busy(a)) : details?.sessionControls ? (a.activeTurn !== undefined || a.status === "closed") && (!busy(a) || !!a.activeTurn) : reading.source === "codex" || reading.source === "pi" || reading.source === "opencode" && !busy(a) || reading.source === "omp" && details?.nativeControls === true && (!details.nativeStart || !busy(a)));
+            goalCommandReady(a) && (!value.nativeReconnect || !!host.reconnectSession && await host.connection?.(id) === "detached") && (reading.source === "devin" ? details?.nativeControls === true && (reading.state === "active" ? busy(a) && !!a.activeTurn : ["paused", "blocked"].includes(reading.state) && !busy(a)) : details?.sessionControls ? (a.activeTurn !== undefined || a.status === "closed") && (!busy(a) || !!a.activeTurn) : reading.source === "codex" || reading.source === "pi" && (reading.state === "active" || !busy(a)) || reading.source === "opencode" && !busy(a) || reading.source === "omp" && details?.nativeControls === true && (!details.nativeStart || !busy(a)));
           value.nativeActionNote = value.nativeActionReady ? null
             : this.saved.excluded.includes(id) ? "This session is excluded from recovery."
             : r?.reason === "uncertain_send" ? "Previous command unconfirmed. Check the conversation."

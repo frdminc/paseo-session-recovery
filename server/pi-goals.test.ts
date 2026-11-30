@@ -50,6 +50,8 @@ describe("pi-goal session entries", () => {
     }
     // A damaged row is skipped, as Pi does, unless the branch needed it.
     expect(readPiGoal(start + "{broken\n" + lines(message("b", "a")), session).reading.state).toBe("active");
+    // A damaged last row may have been the newest goal: do not revive the older one.
+    expect(readPiGoal(start + "{broken\n", session)).toMatchObject({ objective: null, reading: { state: "unknown" } });
   });
   it("accepts custom providers extending pi", () => {
     const config = { agents: { providers: { base: { extends: "pi" }, nested: { extends: "base" }, other: { extends: "claude" }, cycle: { extends: "cycle" } } } };
@@ -94,6 +96,13 @@ describe("pi-goal session files and controls", () => {
     await writeFile(path, lines(header, entry("z", null, goal({ objective: "Rewritten" }))));
     expect((await read()).objective).toBe("Rewritten");
   });
+  it("stays unknown after a damaged last row until a good row follows it", async () => {
+    expect((await read()).reading.state).toBe("active");
+    await appendFile(path, "{broken\n");
+    expect((await read()).reading.state).toBe("unknown");
+    await appendFile(path, lines(message("b", "a")));
+    expect((await read()).reading.state).toBe("active");
+  });
   it("keeps the timeline fallback unless the session belongs to pi-goal", async () => {
     await writeFile(path, lines(header, message("a", null)));
     expect(await read()).toMatchObject({ reading: { state: "cleared", evidence: false, source: "pi" } });
@@ -121,8 +130,8 @@ describe("pi-goal session files and controls", () => {
     const sent: string[] = []; let last = "a";
     const write = async (id: string, value: unknown) => { await appendFile(path, lines(entry(id, last, value))); last = id; };
     const before = await read();
-    const result = await reader.edit(agent, before.revision, "Edited objective", () => {}, async (command) => {
-      sent.push(command);
+    const result = await reader.edit(agent, before.revision, "Edited objective", () => {}, async (command, dispatched) => {
+      dispatched(); sent.push(command);
       if (command === "/goal clear") await write("b", null); else await write("c", goal({ id: "goal-b", objective: "Edited objective" }));
     });
     expect(result).toMatchObject({ state: "active" });
@@ -138,13 +147,31 @@ describe("pi-goal session files and controls", () => {
   });
   it("reports a lost replacement without retrying", async () => {
     const before = await read();
-    const send = vi.fn(async (command: string) => { if (command !== "/goal clear") throw new Error("Receipt lost"); await appendFile(path, lines(entry("b", "a", null))); });
+    const send = vi.fn(async (command: string, dispatched: () => void) => { dispatched(); if (command !== "/goal clear") throw new Error("Receipt lost"); await appendFile(path, lines(entry("b", "a", null))); });
     await expect(reader.edit(agent, before.revision, "Edited objective", () => {}, send)).rejects.toThrow(/previous goal was cleared/);
     expect(send).toHaveBeenCalledTimes(2);
   });
+  it("reports a cleared goal when the session check fails after the clear", async () => {
+    const before = await read(); let changed = false;
+    const check = () => { if (changed) throw new Error("The session changed while you were editing."); };
+    const send = vi.fn(async (_command: string, dispatched: () => void) => { dispatched(); await appendFile(path, lines(entry("b", "a", null))); changed = true; });
+    await expect(reader.edit(agent, before.revision, "Edited objective", check, send)).rejects.toThrow(/previous goal was cleared/);
+    expect(send).toHaveBeenCalledOnce();
+  });
+  it("reports an unconfirmed clear delivery as a cleared goal", async () => {
+    const before = await read();
+    const send = vi.fn(async (_command: string, dispatched: () => void) => { dispatched(); throw new Error("Receipt lost"); });
+    await expect(reader.edit(agent, before.revision, "Edited objective", () => {}, send)).rejects.toThrow(/previous goal was cleared/);
+    expect(send).toHaveBeenCalledOnce();
+  });
+  it("keeps the original error when the clear was never dispatched", async () => {
+    const before = await read(), send = vi.fn(async () => { throw new Error("This workspace is unavailable."); });
+    await expect(reader.edit(agent, before.revision, "Edited objective", () => {}, send)).rejects.toThrow(/workspace is unavailable/);
+    expect(send).toHaveBeenCalledOnce();
+  });
   it("never sends the replacement when clearing is unconfirmed", async () => {
-    const before = await read(), send = vi.fn(async () => {});
-    await expect(reader.edit(agent, before.revision, "Edited objective", () => {}, send)).rejects.toThrow(/clearing/);
+    const before = await read(), send = vi.fn(async (_command: string, dispatched: () => void) => { dispatched(); });
+    await expect(reader.edit(agent, before.revision, "Edited objective", () => {}, send)).rejects.toThrow(/previous goal was cleared/);
     expect(send).toHaveBeenCalledOnce();
   }, 15_000);
 });

@@ -318,7 +318,9 @@ export async function openLocalHost(configuredHome: string, parentPid = process.
             pause: () => driver.cancelAgent(id), resume: async () => { await driver.sendAgentMessage(id, GOAL_PROMPT, { messageId, activeTurnBehavior: "steer" }); } });
         }
         if (source !== "codex" && source !== "opencode" && source !== "pi") throw new RecoveryError("This provider does not expose native pause and resume controls.");
-        const idleOnly = source === "opencode";
+        // Older daemons interrupt the running turn to deliver Pi's command.
+        // Pausing may do that; resuming must never abort unrelated work.
+        const idleOnly = source === "opencode" || source === "pi" && action === "resume";
         checkGoalSession(metadata(agent), expected, "initial", idleOnly);
         const commands = await paseo.agents.ref(id).commands();
         if (commands.error || !nativeGoalCommand(commands.commands, source)) throw new RecoveryError("Native goal commands are unavailable for this session.");
@@ -352,20 +354,21 @@ export async function openLocalHost(configuredHome: string, parentPid = process.
         if (commands.error || !nativeGoalCommand(commands.commands, source)) throw new RecoveryError("Native goal commands are unavailable for this session.");
         await check(); guard();
         try {
-          let sends = 0;
-          const send = async (piCommand?: string) => {
+          let sends = 0, ownMessageAt = expected.lastUserMessageAt;
+          const send = async (piCommand?: string, dispatched?: () => void) => {
             if (driver.getLastServerInfoMessage()?.features?.agentRequestReceipts !== true) throw new RecoveryError("This daemon does not advertise durable message receipts.");
             let current = await fetch(id), baseline = expected;
             if (sends > 0) {
               // Pi's second command follows our own first one: wait for that
-              // short turn, which also moved the last-message timestamp.
+              // short turn, which also moved the last-message timestamp. A later
+              // move is someone else's message and still counts as a change.
               for (let n = 0; n < 20 && current && busy(current); n++) { await new Promise((resolve) => setTimeout(resolve, 250)); guard(); current = await fetch(id); }
-              if (current) baseline = { ...expected, lastUserMessageAt: current.lastUserMessageAt };
+              if (current) baseline = { ...expected, lastUserMessageAt: ownMessageAt === expected.lastUserMessageAt ? current.lastUserMessageAt : ownMessageAt };
             }
             checkGoalSession(current, baseline, "final", idleOnly);
             const currentWorkspace = await paseo.workspaces.ref(workspace.id).refresh();
             if (!currentWorkspace || currentWorkspace.archivingAt) throw new RecoveryError("This workspace is unavailable.");
-            await check(); guard(); submitted();
+            await check(); guard(); submitted(); dispatched?.();
             // OpenCode strips one wrapping quote at each edge. Wrapping the raw
             // objective preserves quotes/newlines without JSON escape sequences.
             const command = piCommand ?? (source === "opencode" ? `/goal edit "${objective.trim()}"` : `/goal ${objective.trim()}`);
@@ -373,6 +376,8 @@ export async function openLocalHost(configuredHome: string, parentPid = process.
             const receipt = sends++ ? `${messageId}-${sends}` : messageId;
             try { await driver.sendAgentMessage(id, command, { messageId: receipt, activeTurnBehavior: "steer" }); }
             catch { throw new RecoveryError("The goal edit delivery could not be confirmed. Check the conversation and reload before trying again."); }
+            // The daemon records a message before it answers the send request.
+            if (piCommand && sends === 1) ownMessageAt = (await fetch(id))?.lastUserMessageAt ?? ownMessageAt;
           };
           return source === "opencode" ? await openCodeGoals.edit(agent, revision, objective, guard, send)
             : source === "claude" ? await claudeGoals.edit(agent, revision, objective, guard, send)

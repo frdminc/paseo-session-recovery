@@ -1,5 +1,6 @@
 import type { PaseoAgent } from "@getpaseo/client";
 import { createHash } from "node:crypto";
+import { constants } from "node:fs";
 import { lstat, open, readFile } from "node:fs/promises";
 import { isAbsolute, join } from "node:path";
 import { setImmediate } from "node:timers/promises";
@@ -29,17 +30,19 @@ export function piProvider(config: unknown, provider: string): boolean {
 
 // `goal` is absent on ordinary entries and null when pi-goal cleared it.
 interface Node { parent: string | null; goal?: unknown }
-interface Index { session: string | null; linear: boolean; nodes: Map<string, Node>; leaf: string | null; latest?: { goal: unknown }; recorded: boolean }
-const index = (): Index => ({ session: null, linear: false, nodes: new Map(), leaf: null, recorded: false });
+interface Index { session: string | null; linear: boolean; nodes: Map<string, Node>; leaf: string | null; latest?: { goal: unknown }; recorded: boolean; damagedTail: boolean }
+const index = (): Index => ({ session: null, linear: false, nodes: new Map(), leaf: null, recorded: false, damagedTail: false });
 function add(state: Index, line: string): void {
   let e: Record<string, unknown>;
   try { e = object(JSON.parse(line)); }
   catch (error) {
     // Pi skips a damaged row. In a tree, a lost row that mattered also breaks
-    // the parent chain; a linear file offers no such check.
-    if (state.session && !state.linear) return;
+    // the parent chain; a linear file offers no such check. A damaged last row
+    // has no child to show that, so the state stays unknown until a good row.
+    if (state.session && !state.linear) { state.damagedTail = true; return; }
     throw error;
   }
+  state.damagedTail = false;
   if (!state.session) {
     if (e.type !== "session" || typeof e.id !== "string" || ![undefined, 1, 2, 3].includes(e.version as number)) throw new Error("Invalid Pi session header");
     state.session = e.id; state.linear = e.version === undefined || e.version === 1; return;
@@ -68,10 +71,11 @@ function decode(value: unknown, session: string): GoalDetails {
     revision: hash(JSON.stringify([session, g.id, objective, state, tokenBudget])) };
 }
 function details(state: Index, session: string): GoalDetails {
-  if (state.session !== session) return empty();
+  if (state.session !== session || state.damagedTail) return empty();
   const none = () => empty("cleared", state.recorded);
   if (state.linear) return state.latest ? decode(state.latest.goal, session) : none();
-  // Follow the current branch so a rewound goal cannot come back.
+  // Follows the file's current branch; pi-goal itself keeps its in-memory goal
+  // until restart.
   let leaf = state.leaf; const seen = new Set<string>();
   while (leaf !== null) {
     if (seen.has(leaf)) return empty(); seen.add(leaf);
@@ -139,7 +143,8 @@ export class PiGoals {
       if (hit?.session !== session || hit.path !== path || hit.inode !== before.ino || hit.dev !== before.dev || size < hit.size || size === hit.size && before.mtimeNs !== hit.mtime || size - hit.offset > appendLimit) hit = undefined;
       if (hit && hit.size === size) return hit;
       if (!hit && size > coldLimit) return failed;
-      const file = await open(path, "r");
+      // A link or pipe swapped in after lstat must not be followed or block.
+      const file = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
       try {
         const stat = await file.stat({ bigint: true }); if (stat.ino !== before.ino || stat.dev !== before.dev) return failed;
         const state = hit?.index ?? index(); let offset = hit?.offset ?? 0, readOffset = offset, length = 0;
@@ -193,8 +198,9 @@ export class PiGoals {
   }
   // pi-goal asks "Replace goal?" before overwriting an unfinished goal, which
   // would block an inline edit. Clear first, confirm it, then set the new one.
-  // `send` runs once per command and must wait until the session is idle.
-  async edit(agent: PaseoAgent, revision: string, objective: string, check: () => void, send: (command: string) => Promise<void>): Promise<GoalReading> {
+  // `send` runs once per command, must wait until the session is idle, and calls
+  // `dispatched` just before the message can reach the provider.
+  async edit(agent: PaseoAgent, revision: string, objective: string, check: () => void, send: (command: string, dispatched: () => void) => Promise<void>): Promise<GoalReading> {
     const invalid = goalObjectiveError(objective, "pi"); if (invalid) throw new Error(invalid);
     const before = await this.details(agent); check();
     if (!before || before.revision !== revision || !before.objective || !["active", "paused", "limited"].includes(before.reading.state)) throw new Error("The Pi goal changed or is unavailable. Reload before saving.");
@@ -203,14 +209,16 @@ export class PiGoals {
     // Validate the second command before the first one destroys anything.
     const command = piGoalCommand(text, before.tokenBudget);
     if (!command) throw new Error("Pi cannot keep this token budget with this objective. Start the text with a different word.");
-    await send("/goal clear"); check();
-    if (!await this.confirm(agent, check, (next) => next.reading.state === "cleared")) throw new Error("Pi has not confirmed clearing the previous goal. Check the conversation and reload before trying again.");
     const lost = "The previous goal was cleared, but Pi has not confirmed the new one. Check the conversation before trying again.";
-    let after: GoalDetails | null;
+    // Once the clear can have reached Pi, every failure may have cost the goal.
+    let clearing = false, after: GoalDetails | null = null;
     try {
-      await send(command); check();
-      after = await this.confirm(agent, check, (next) => next.objective === text && next.tokenBudget === before.tokenBudget);
-    } catch { throw new Error(lost); }
+      await send("/goal clear", () => { clearing = true; }); check();
+      if (await this.confirm(agent, check, (next) => next.reading.state === "cleared")) {
+        await send(command, () => {}); check();
+        after = await this.confirm(agent, check, (next) => next.objective === text && next.tokenBudget === before.tokenBudget);
+      }
+    } catch (error) { throw clearing ? new Error(lost) : error; }
     if (!after) throw new Error(lost);
     return after.reading;
   }
