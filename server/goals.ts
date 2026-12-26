@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import type { ScheduleSnapshot } from "../shared/schedules";
 
 export type GoalState = "active" | "paused" | "blocked" | "limited" | "complete" | "cleared" | "unknown";
 export type GoalSource = "codex" | "opencode" | "claude" | "omp" | "devin" | "pi" | "antigravity" | "hermes";
@@ -7,6 +8,7 @@ export interface GoalReading { state: GoalState; key: string | null; evidence: b
 // selected goal may still receive one delayed follow-up.
 export function followsUpAfterStop(source: GoalReading["source"]): boolean { return source === "claude" || source === "antigravity"; }
 export interface GoalDetails {
+  schedules?: ScheduleSnapshot | null;
   reading: GoalReading; objective: string | null; revision: string;
   identity?: string;
   sessionControls?: boolean;

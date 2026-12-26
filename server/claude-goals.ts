@@ -6,6 +6,7 @@ import { homedir } from "node:os";
 import { join, resolve } from "node:path";
 import { goalObjectiveError } from "../shared/goal-editor";
 import type { GoalDetails, GoalReading } from "./goals";
+import { readClaudeSchedules } from "./claude-schedules";
 
 const maxBytes = 8 * 1024 * 1024;
 const unknown: GoalReading = { state: "unknown", key: null, evidence: true, source: "claude" };
@@ -35,7 +36,7 @@ export function claudeProjectName(cwd: string): string {
 // Claude's own restore path follows goal_status attachments in the current
 // conversation. Do not infer goals from ordinary messages, skills or Task tools.
 // Follow parentUuid so a rewound/abandoned branch cannot revive an old goal.
-export function readClaudeGoal(text: string, sessionId: string, complete = true): GoalDetails {
+export function readClaudeGoal(text: string, sessionId: string, complete = true, includeSchedules = false): GoalDetails {
   if (text && !text.endsWith("\n")) return empty();
   const nodes = new Map<string, Record<string, unknown>>();
   let head: string | null = null;
@@ -48,25 +49,30 @@ export function readClaudeGoal(text: string, sessionId: string, complete = true)
     nodes.set(entry.uuid, entry); head = entry.uuid;
   }
   const seen = new Set<string>();
+  const branch: Record<string, unknown>[] = [];
+  let result: GoalDetails | undefined;
   while (head !== null) {
-    if (seen.has(head)) return empty(); seen.add(head);
-    const entry = nodes.get(head); if (!entry) return empty();
+    if (seen.has(head)) return result ? { ...result, schedules: null } : empty(); seen.add(head);
+    const entry = nodes.get(head); if (!entry) break;
+    branch.push(entry);
     const goal = object(entry.attachment);
-    if (entry.type === "attachment" && goal.type === "goal_status") {
+    if (!result && entry.type === "attachment" && goal.type === "goal_status") {
       const objective = typeof goal.condition === "string" ? goal.condition.trim() : "";
       if (!objective || objective.length > 4000 || typeof goal.met !== "boolean" || goal.failed !== undefined && typeof goal.failed !== "boolean") return empty();
       const state = goal.failed === true ? "cleared" : goal.met ? goal.sentinel === true ? "cleared" : "complete" : "active";
       const key = createHash("sha256").update(objective).digest("hex");
-      return { reading: { state, key, evidence: true, source: "claude", ...(state === "active" ? { nativeContinuation: true } : {}) },
+      result = { reading: { state, key, evidence: true, source: "claude", ...(state === "active" ? { nativeContinuation: true } : {}) },
         objective, tokenBudget: null, tokensUsed: typeof goal.tokens === "number" && Number.isFinite(goal.tokens) && goal.tokens >= 0 ? goal.tokens : null,
         revision: createHash("sha256").update(JSON.stringify({ sessionId, uuid: entry.uuid, objective, state })).digest("hex"), sessionControls: state === "active" };
+      if (!includeSchedules) return result;
     }
     head = entry.parentUuid as string | null;
   }
   // Reaching a root (a new conversation or a compaction boundary) proves the
   // current chain holds no goal, even when only the tail of the file was read:
   // Claude re-records an active goal after compaction.
-  return nodes.size || complete ? empty({ state: "cleared", key: null, evidence: false, source: "claude" }) : empty();
+  result ??= head === null && (nodes.size > 0 || complete) ? empty({ state: "cleared", key: null, evidence: false, source: "claude" }) : empty();
+  return includeSchedules ? { ...result, schedules: readClaudeSchedules(branch) } : result;
 }
 
 export class ClaudeGoals {
@@ -124,7 +130,7 @@ export class ClaudeGoals {
         if (bytesRead !== buffer.length || after.ino !== before.ino || after.dev !== before.dev || after.size !== before.size || after.mtimeNs !== before.mtimeNs) return empty();
         const start = offset ? buffer.indexOf(10) + 1 : 0;
         if (offset && !start) return empty();
-        const value = readClaudeGoal(buffer.subarray(start).toString("utf8"), agent.persistence.sessionId, offset === 0);
+        const value = readClaudeGoal(buffer.subarray(start).toString("utf8"), agent.persistence.sessionId, offset === 0, true);
         this.snapshots.set(key, { signature, value }); return value;
       } finally { await file.close(); }
     } catch { this.paths.delete(key); this.snapshots.delete(key); return empty(); }

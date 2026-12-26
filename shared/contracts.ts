@@ -1,5 +1,6 @@
 import { defineRpc, defineSettings } from "@getpaseo/plugin";
 import { z } from "zod";
+import { scheduleSnapshotSchema } from "./schedules";
 
 export const DEFAULT_PROMPT = "The session was interrupted. Review the conversation and current project state, then continue the unfinished task. Check whether commands, file changes, or external actions already completed before repeating them. Respect any user stop request, pending question, or approval requirement. If the task is already complete, report that and stop.";
 export const GOAL_PROMPT = "The previous turn ended while this session's goal was still active. Read the current goal and recent conversation, then continue the next unfinished step. Check existing work before repeating commands or external actions. Keep working until the goal is achieved or a real dependency requires user input. Do not mark the goal complete just because a turn ended; verify the result first. Respect user stop requests, questions, approvals, and token or usage limits. If the goal is already complete, verify it, update its status, and stop.";
@@ -23,7 +24,7 @@ export const preferences = defineSettings({
 export type Preferences = z.output<typeof preferences.schema>;
 export const phaseSchema = z.enum(["watching", "waiting", "interrupted", "scheduled", "review", "sending", "resumed", "completed", "stopped", "dismissed"]);
 export const reasonSchema = z.enum([
-  "active", "input", "daemon_restart", "shutdown", "runtime_closed", "monitor_gap", "unknown_end", "transient_error", "provider_error",
+  "active", "input", "daemon_restart", "shutdown", "runtime_closed", "monitor_gap", "unknown_end", "transient_error", "provider_error", "usage_limit",
   "attempt_limit", "too_old", "subagent", "parent_unavailable", "workspace_unavailable", "no_history", "unknown_state", "new_activity", "finished",
   "user_stop", "archived", "missing", "excluded", "disabled", "uncertain_send", "sent", "reconnected", "dismissed",
   "goal_check", "goal_active", "goal_paused", "goal_blocked", "goal_limited", "goal_complete", "goal_cleared", "goal_unknown", "goal_limit", "goal_disabled", "goal_unselected", "goal_recovery_disabled",
@@ -36,6 +37,7 @@ export const reasonText: Record<Reason, string> = {
   runtime_closed: "The session closed; the cause could not be confirmed", monitor_gap: "The monitor was stopped or reloaded during this turn",
   unknown_end: "The turn stopped without a matching end event", transient_error: "The provider reported a temporary connection or service error",
   provider_error: "The provider reported an error; review it in the session", attempt_limit: "Automatic retry limit reached",
+  usage_limit: "The account usage limit is reached; automatic recovery is held",
   too_old: "The interruption is older than the recovery window", subagent: "Subagent recovery requires review",
   parent_unavailable: "A parent is active, archived, missing, or waiting for input", workspace_unavailable: "The workspace is archived, missing, or being archived",
   no_history: "Provider history is unavailable", unknown_state: "The session state could not be verified", new_activity: "The conversation changed after the interruption",
@@ -73,6 +75,7 @@ export const scanRpc = defineRpc({ name: "recovery.scan", input: z.object({}), o
 export const watchGoalRpc = defineRpc({ name: "recovery.goal.watch", input: z.object({ id: z.string().min(1), key: z.string().min(1).optional(), resetAttempts: z.boolean().default(false), resumeBlocked: z.boolean().default(false) }), output: ok });
 export const unwatchGoalRpc = defineRpc({ name: "recovery.goal.unwatch", input: z.object({ id: z.string().min(1) }), output: ok });
 export const goalControlSchema = z.object({
+  schedules: scheduleSnapshotSchema.nullable().optional(),
   id: z.string(), workspaceId: z.string().nullable(), visible: z.boolean(),
   state: rowSchema.shape.goalState, key: z.string().nullable(), selected: z.boolean(), canSelect: z.boolean(),
   automatic: z.boolean(), attempts: z.number().int().nonnegative(), maxAttempts: z.number().int().positive(), delaySeconds: z.number().int().positive(),

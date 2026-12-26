@@ -1,10 +1,12 @@
 import { defineRpc } from "@getpaseo/plugin";
 import { z } from "zod";
+import { scheduleSnapshotSchema } from "./schedules";
 
 export const MAX_GOAL_LENGTH = 16_000;
 export type GoalEditorSource = "codex" | "opencode" | "claude" | "omp" | "devin" | "pi" | "antigravity" | "hermes";
 export function goalLengthLimit(source: GoalEditorSource | null): number { return source === "opencode" || source === "claude" ? 4000 : MAX_GOAL_LENGTH; }
 export const goalEditorSchema = z.object({
+  schedules: scheduleSnapshotSchema.nullable().optional(),
   id: z.string(), title: z.string(), provider: z.string(), supported: z.boolean(),
   source: z.enum(["codex", "opencode", "claude", "omp", "devin", "pi", "antigravity", "hermes"]).nullable().default(null),
   objective: z.string().nullable(), state: z.enum(["active", "paused", "blocked", "limited", "complete", "cleared", "unknown"]),

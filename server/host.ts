@@ -40,6 +40,7 @@ export interface RecoveryHost {
   resumeBlockedGoal?(id: string, key: string, expected: Agent, check: () => void, messageId: string, submitted?: () => void, identity?: string): Promise<GoalReading>;
   connection?(id: string): Promise<"loaded" | "detached" | "unknown">;
   reconnectSession?(id: string, expected: Agent, check: () => void): Promise<Agent>;
+  usageExhausted?(id: string): Promise<boolean>;
   shuttingDown(): Promise<boolean>;
   send(id: string, prompt: string, messageId: string, expected: Agent, check: () => void): Promise<void>;
   close(): Promise<void>;
@@ -55,6 +56,21 @@ export function metadata(a: PaseoAgent): Agent {
     persistence: Boolean(a.persistence?.sessionId), sessionId: a.persistence?.sessionId ?? null, internal: "internal" in a && a.internal === true,
     modeId: a.currentModeId === undefined ? a.runtimeInfo?.modeId ?? null : a.currentModeId,
   };
+}
+interface UsageReading {
+  status: string;
+  windows?: readonly { usedPct?: number | null; remainingPct?: number | null; resetsAt?: string | null }[];
+  balances?: readonly { remaining?: number | null }[];
+}
+// A report is exhausted only when a window has no quota left before its reset
+// and no balance, such as Codex credits, can pay for more usage.
+export function usageReportExhausted(report: UsageReading, now: number): boolean {
+  if (report.status !== "available" || report.balances?.some((balance) => (balance.remaining ?? 0) > 0)) return false;
+  return (report.windows ?? []).some((window) => {
+    const remaining = window.remainingPct ?? (typeof window.usedPct === "number" ? 100 - window.usedPct : null);
+    const resetsAt = window.resetsAt ? Date.parse(window.resetsAt) : NaN;
+    return remaining !== null && remaining <= 0 && !(resetsAt <= now);
+  });
 }
 export function nativeGoalCommand(commands: readonly { name: string; kind?: string; description: string }[], source: GoalSource): boolean {
   const descriptions: Record<GoalSource, string[]> = {
@@ -234,6 +250,17 @@ export async function openLocalHost(configuredHome: string, parentPid = process.
         const value = await driver.invokePluginRpc("session-recovery", CONNECTION_RPC, { op: "inspect", id }) as ConnectionOutput;
         await check();
         return value.protocol === 1 && value.available ? value.state ?? "unknown" : "unknown";
+      },
+      async usageExhausted(id) {
+        await check();
+        // Paseo associates each agent with the usage reports of its provider login.
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        try {
+          const { reports } = await Promise.race([driver.listUsageReports({ agentId: id }),
+            new Promise<never>((_, reject) => { timer = setTimeout(() => reject(new RecoveryError("The usage lookup timed out.")), 5000); })]);
+          await check();
+          return reports.some((entry) => usageReportExhausted(entry.report, Date.now()));
+        } finally { clearTimeout(timer); }
       },
       async reconnectSession(id, expected, guard) {
         await check(); guard();

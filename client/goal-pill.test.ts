@@ -9,6 +9,7 @@ import { goalErrorText, goalPreviewLabel, goalReadOnlyText } from "./goal-presen
 import type { PillAgent } from "./goal-pill-controller";
 vi.mock("./goal-pill-icon", () => ({ GoalPillIcon: () => null }));
 vi.mock("./goal-editor", () => ({ GoalEditorContent: () => null }));
+vi.mock("./schedules", () => ({ SchedulesContent: () => null }));
 
 const agent = { id: "session", workspaceId: "workspace", status: "idle", provider: "codex" };
 type PillButton = Parameters<PluginClientContext["addComposerPill"]>[0]["button"];
@@ -34,7 +35,7 @@ async function fixture(patch: Partial<GoalControl> = {}, agentPatch: Partial<Pil
     buttons.set(pill.id, pill.button);
     return { update: (value: Partial<PillButton>) => { update(value); buttons.set(pill.id, { ...buttons.get(pill.id)!, ...value }); }, remove };
   });
-  const client = { rpc, addComposerPill, paseo: { providers: { snapshot: async () => ({ entries: [{ provider: "devin", source: "custom", enabled: true }] }), subscribe: () => () => {} }, agents: { list } } } as unknown as PluginClientContext;
+  const client = { rpc, addComposerPill, paseo: { providers: { snapshot: async () => ({ entries: ["devin", "claude-codex"].map(provider => ({ provider, source: "custom", enabled: true })) }), subscribe: () => () => {} }, agents: { list } } } as unknown as PluginClientContext;
   cleanup = contributeGoalPills(client);
   await vi.waitFor(() => expect(snapshot).toBeTypeOf("function"));
   snapshot({ entries: [{ agent: observed }] });
@@ -53,6 +54,28 @@ async function fixture(patch: Partial<GoalControl> = {}, agentPatch: Partial<Pil
 }
 
 describe("목표 미리보기와 네이티브 재생 제어", () => {
+  it("완료 Goal의 예약 보고는 별도로 표시하고 재생 제어를 만들지 않는다", async () => {
+    const f = await fixture({ source: "claude", state: "complete", nativeAction: null, schedules: {
+      complete: false, reportedAt: null, jobs: [{ id: "timer", kind: "cron", schedule: "*/5 * * * *", recurring: true, nextRunAt: null }],
+    } }, { provider: "claude-codex" });
+    expect(f.buttons.get("claude-schedules")).toMatchObject({ label: "Schedules · 1", title: "Schedules last reported by Claude", behavior: { kind: "popover" } });
+    expect(f.buttons.has("goal-playback")).toBe(false);
+    cleanup?.(); cleanup = undefined; expect(f.remove).toHaveBeenCalledTimes(2);
+  });
+  it("보고가 없어지거나 조회에 실패하면 이전 예약 버튼을 숨긴다", async () => {
+    vi.useFakeTimers();
+    const f = await fixture({ source: "claude", schedules: { complete: false, reportedAt: null,
+      jobs: [{ id: "wake", kind: "wakeup", schedule: null, recurring: null, nextRunAt: 1793319000000 }] } }, { provider: "claude" });
+    expect(f.buttons.get("claude-schedules")?.visible).toBe(true);
+    f.set({ schedules: null }); await vi.advanceTimersByTimeAsync(20_000);
+    expect(f.buttons.get("claude-schedules")?.visible).toBe(false);
+    f.set({ schedules: { complete: false, reportedAt: null,
+      jobs: [{ id: "wake", kind: "wakeup", schedule: null, recurring: null, nextRunAt: 1793319000000 }] } });
+    await vi.advanceTimersByTimeAsync(20_000);
+    expect(f.buttons.get("claude-schedules")?.visible).toBe(true);
+    f.rpc.mockRejectedValueOnce(new Error("offline")); await vi.advanceTimersByTimeAsync(20_000);
+    expect(f.buttons.get("claude-schedules")?.visible).toBe(false);
+  });
   it("별칭과 ACP 제공자는 캐시된 provider 목록으로 진입을 등록하고 Goal은 마운트 후에만 조회한다", async () => {
     let snapshot!: (value: { entries: Array<{ agent: PillAgent }> }) => void;
     const rpc = vi.fn(), remove = vi.fn(), addComposerPill = vi.fn(() => ({ update: vi.fn(), remove: vi.fn() }));
@@ -76,6 +99,12 @@ describe("목표 미리보기와 네이티브 재생 제어", () => {
   });
   it("전송 계층의 requestType와 code는 사용자 오류 문구에 노출하지 않는다", () => {
     expect(goalErrorText(new Error("Request failed: The session changed while reading its goal.\nrequestType=plugin.rpc.invoke.request\ncode=handler_error"))).toBe("Changed. Reload.");
+  });
+  it("네이티브 명령 누락을 일반 연결 오류나 재조회 안내로 숨기지 않는다", () => {
+    expect(goalErrorText(new Error("Native goal commands are unavailable for this session.")))
+      .toBe("Native /goal unavailable in Paseo. Check the provider connection.");
+    expect(goalErrorText(new Error("Codex goal commands are not enabled for this session. Reload it when idle.")))
+      .toBe("Native /goal unavailable in Paseo. Check the provider connection.");
   });
   it("활성 Goal과 실제 세션 실행 상태를 구분한다", () => {
     const goal = { state: "active", objective: "Finish the fixture" } as GoalControl;
