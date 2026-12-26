@@ -25,6 +25,7 @@ function piTurns(expected: Agent): Pick<NativeGoalResume, "trackCompletion" | "n
 }
 // Paseo runs each Hermes command as its own turn, which may end at once.
 const hermesTurns: Pick<NativeGoalResume, "trackCompletion"> = { trackCompletion: true };
+const commandScope = (a: Agent, generation: number, source: string | null | undefined) => JSON.stringify([generation, a.provider, a.sessionId, a.modeId, source]);
 function suspendedGoal(r: RecordEntry): boolean {
   return !r.goalInterruption && isSelectedGoal(r) && ["review", "stopped"].includes(r.phase) && ["goal_paused", "goal_blocked", "goal_limited", "goal_unknown"].includes(r.reason);
 }
@@ -61,6 +62,7 @@ export class RecoveryService {
   private nativeGoalResumes = new Map<string, NativeGoalResume>();
   private goalEditTickets = new Map<string, GoalEditTicket>();
   private goalActionTickets = new Map<string, GoalActionTicket>();
+  private unavailableGoalCommands = new Map<string, string>();
   private editorReads = new Map<string, Promise<GoalEditorSnapshot>>();
   private turnEnds = new Map<string, number>();
   private connectedAt = 0;
@@ -236,6 +238,7 @@ export class RecoveryService {
             if (!r.humanRequired && await host.shuttingDown()) this.set(r, "interrupted", "shutdown");
             else { delete r.goalInterruption; this.set(r, "stopped", "user_stop"); this.audit(r, "stopped"); }
           } else if (r.humanRequired) this.review(r, "input");
+          else if (event.outcome.error.code === "usage_limit") { delete r.goalInterruption; this.review(r, "usage_limit"); }
           else if (isTransient(event.outcome.error.code) && isSelectedGoal(r) && (r.goal?.state === "active" || r.goalInterruption?.key === r.goal?.key)) {
             r.goalInterruption = { key: r.goal!.key!, cause: "transient_error", at: r.goalInterruption?.at ?? at,
               ...(r.goal!.identity ? { identity: r.goal!.identity } : {}) };
@@ -265,6 +268,14 @@ export class RecoveryService {
     let reason = snapshotBlock(agent, r, workspace);
     if (!reason && agent && await this.parentBlock(agent, host)) reason = "parent_unavailable";
     return { agent, reason };
+  }
+  // Automatic recovery waits while the account Paseo associates with the
+  // session has no usage left. An unavailable report keeps the earlier behavior.
+  private async usageHeld(r: RecordEntry, host: RecoveryHost, guard: () => void): Promise<boolean> {
+    const exhausted = await host.usageExhausted?.(r.id).catch(() => false) ?? false;
+    guard();
+    if (exhausted) { delete r.goalInterruption; this.review(r, "usage_limit"); }
+    return exhausted;
   }
   private async inspectGoal(r: RecordEntry, host: RecoveryHost): Promise<void> {
     const reading = await host.goal?.(r.id, { allowTimeline: false, ...(r.goal?.selectedKey ? { inspectOmp: true } : {}) }) ?? { state: "unknown" as const, key: null, evidence: false };
@@ -415,6 +426,7 @@ export class RecoveryService {
       this.set(r, "review", "goal_check"); return;
     }
     if (!reconnect && reading.source === "omp") { this.review(r, "goal_unknown"); return; }
+    if (await this.usageHeld(r, host, guard)) return;
     const messageId = `session-recovery-goal-${randomUUID()}`;
     interruption.sessionId = agent.sessionId ?? null;
     this.set(r, "sending", interruption.cause); r.attemptMessageId = messageId;
@@ -478,6 +490,7 @@ export class RecoveryService {
       if (manual) throw new RecoveryError("The session cannot be resumed in its current state. Open it and review the latest state."); return;
     }
     if (ticket && (ticket.revision !== r.revision || ticket.fingerprint !== fingerprint(result.agent))) throw new RecoveryError("The session changed after the preview. Prepare recovery again.");
+    if (!manual && await this.usageHeld(r, host, guard)) { await this.persist(); return; }
     if (recoverGoal && !manual && host.connection && host.reconnectSession) {
       const connection = await host.connection(r.id); guard();
       if (connection === "detached") {
@@ -663,7 +676,8 @@ export class RecoveryService {
     const details = await host.goalDetails?.(id, { allowTimeline: false }); this.check(generation);
     if (!details) return { ...view, note: "This provider does not expose a supported goal editor. Use its native goal controls." };
     const source = details.reading.source;
-    Object.assign(view, { objective: details.objective, state: details.reading.state, tokenBudget: details.tokenBudget, tokensUsed: details.tokensUsed, key: details.reading.key });
+    Object.assign(view, { objective: details.objective, state: details.reading.state, tokenBudget: details.tokenBudget, tokensUsed: details.tokensUsed, key: details.reading.key,
+      schedules: (this.changes.get(id) ?? 0) === changed ? details.schedules ?? null : null });
     if (!source || source === "timeline") return { ...view, note: "This provider exposes goal history for viewing. Editing and native pause/resume are unavailable through this plugin connection." };
     const sessionControls = details.sessionControls === true;
     const nativeOmp = source === "omp" && details.nativeControls === true;
@@ -690,6 +704,20 @@ export class RecoveryService {
     if (!sessionControls && !controlsWhileBusy && busy(a)) return { ...view, note: details.nativeStart ? "Wait for this turn to finish before starting a native OMP goal." : "Wait for this session's current turn to finish before editing its goal. Saving starts native goal work." };
     const workspace = await host.workspace(a.workspaceId); this.check(generation);
     if (!workspace || workspace.archived || workspace.archiving || (sessionControls ? !host.controlGoal : !host.editGoal)) return { ...view, note: "Native goal commands are unavailable for this session. Reload it when idle." };
+    // 실패가 확인된 뒤 명시적으로 다시 열 때만 명령 지원을 재확인한다.
+    // 최초 조회나 주기적인 미리보기에서 명령 검색으로 제공자를 시작하지 않는다.
+    if (!reconnect && (source === "codex" || source === "opencode" || source === "pi" || source === "hermes") && this.unavailableGoalCommands.get(id) === commandScope(a, generation, source)) {
+      const supported = await host.supportsGoalCommand?.(id, source);
+      this.check(generation);
+      if (!supported) {
+        if (this.unavailableGoalCommands.size >= 100) this.unavailableGoalCommands.delete(this.unavailableGoalCommands.keys().next().value!);
+        this.unavailableGoalCommands.set(id, commandScope(a, generation, source));
+        this.controls.delete(id);
+        return { ...view, note: "Native goal commands are unavailable for this session. Paseo is not advertising /goal. Check its provider connection before trying again." };
+      }
+      this.unavailableGoalCommands.delete(id);
+      this.controls.delete(id);
+    }
     this.check(generation);
     let expected = a, ticketChanged = changed;
     if ((this.changes.get(id) ?? 0) !== changed) {
@@ -790,6 +818,10 @@ export class RecoveryService {
         await this.persist(); return { ok: true };
       } catch (error) {
         if (error instanceof OmpGoalPreconditionError) native.submitted = false;
+        if (!native.submitted && error instanceof Error && /Native goal commands are unavailable/.test(error.message)) {
+          if (this.unavailableGoalCommands.size >= 100) this.unavailableGoalCommands.delete(this.unavailableGoalCommands.keys().next().value!);
+          this.unavailableGoalCommands.set(id, commandScope(a, generation, ticket.source));
+        }
         if (native.submitted || (this.changes.get(id) ?? 0) !== changed) this.review(intent, native.submitted ? "uncertain_send" : "goal_check");
         else if (previous) this.saved.records[id] = previous;
         else delete this.saved.records[id];
@@ -845,7 +877,7 @@ export class RecoveryService {
     return (async () => {
       const { host, generation, changed } = await this.readContext(id);
       const cached = this.controls.get(id);
-      if (!fresh && cached && (!preview || cached.preview) && cached.generation === generation && cached.changed === changed && this.now() - cached.at < (cached.value.visible ? 15_000 : 300_000)) return cached.value;
+      if (!fresh && cached && (!preview || cached.preview) && cached.generation === generation && cached.changed === changed && this.now() - cached.at < (cached.value.visible || cached.value.schedules?.jobs.length ? 15_000 : 300_000)) return cached.value;
       const a = await host.fetch(id); this.check(generation);
       const value: GoalControl = { id, workspaceId: a?.workspaceId ?? null, visible: false, state: null, key: null, selected: false, canSelect: false,
         automatic: this.settings.enabled && this.settings.continueGoals, attempts: 0, maxAttempts: this.settings.goalMaxAttempts, delaySeconds: this.settings.goalDelaySeconds, note: null };
@@ -862,18 +894,21 @@ export class RecoveryService {
         // Inspection never opts a session in, schedules a turn, or writes a recovery record.
         if ((this.changes.get(id) ?? 0) !== changed) { value.note = "The session changed while checking its goal. Try again."; return value; }
         if (preview) {
+          value.schedules = details?.schedules ?? null;
           value.objective = details?.objective ?? null; value.source = reading.source ?? null; value.nativeStart = details?.nativeStart === true;
           value.nativeAction = reading.source === "pi" || reading.source === "hermes" ? !reading.key ? null : reading.state === "active" ? "pause" : reading.state === "paused" ? "resume" : null : reading.source === "devin" ? details?.nativeControls && reading.key ? reading.state === "active" ? busy(a) && a.activeTurn ? "pause" : null : ["paused", "blocked"].includes(reading.state) ? "resume" : null : null : details?.nativeStart ? "resume" : details?.sessionControls && !!reading.key && ["active", "paused"].includes(reading.state) ? busy(a) ? "pause" : "resume" : (reading.source === "codex" || reading.source === "opencode" || reading.source === "omp" && details?.nativeControls) && !!reading.key
             ? reading.state === "active" ? "pause" : (reading.source === "omp" ? reading.state === "paused" : ["paused", "blocked", "limited"].includes(reading.state)) ? "resume" : null : null;
           value.nativeReconnect = value.nativeAction === "pause" && !details?.sessionControls && reading.state === "active" && a.status === "closed" && a.activeTurn == null;
           if (value.nativeReconnect) value.nativeAction = "resume";
+          const commandsUnavailable = !value.nativeReconnect && this.unavailableGoalCommands.get(id) === commandScope(a, generation, reading.source);
           value.nativeActionReady = !this.saved.excluded.includes(id) && !r?.humanRequired && r?.reason !== "uncertain_send" && r?.phase !== "sending" && !r?.expectingStart &&
-            goalCommandReady(a) && (!value.nativeReconnect || !!host.reconnectSession && await host.connection?.(id) === "detached") && (reading.source === "devin" ? details?.nativeControls === true && (reading.state === "active" ? busy(a) && !!a.activeTurn : ["paused", "blocked"].includes(reading.state) && !busy(a)) : details?.sessionControls ? (a.activeTurn !== undefined || a.status === "closed") && (!busy(a) || !!a.activeTurn) : reading.source === "codex" || (reading.source === "pi" || reading.source === "hermes") && (reading.state === "active" || !busy(a)) || reading.source === "opencode" && !busy(a) || reading.source === "omp" && details?.nativeControls === true && (!details.nativeStart || !busy(a)));
+            !commandsUnavailable && goalCommandReady(a) && (!value.nativeReconnect || !!host.reconnectSession && await host.connection?.(id) === "detached") && (reading.source === "devin" ? details?.nativeControls === true && (reading.state === "active" ? busy(a) && !!a.activeTurn : ["paused", "blocked"].includes(reading.state) && !busy(a)) : details?.sessionControls ? (a.activeTurn !== undefined || a.status === "closed") && (!busy(a) || !!a.activeTurn) : reading.source === "codex" || (reading.source === "pi" || reading.source === "hermes") && (reading.state === "active" || !busy(a)) || reading.source === "opencode" && !busy(a) || reading.source === "omp" && details?.nativeControls === true && (!details.nativeStart || !busy(a)));
           value.nativeActionNote = value.nativeActionReady ? null
             : this.saved.excluded.includes(id) ? "This session is excluded from recovery."
             : r?.reason === "uncertain_send" ? "Previous command unconfirmed. Check the conversation."
             : r?.phase === "sending" || r?.expectingStart ? "Waiting for the previous goal command."
             : r?.humanRequired || a.pendingPermissions > 0 ? "Waiting for your input."
+            : commandsUnavailable ? "Native /goal unavailable in Paseo. Open Goal and reload after checking the provider connection."
             : !goalCommandReady(a) ? "Session unavailable. Reload its controls."
             : value.nativeReconnect ? "Session connection unavailable. Reload its controls."
             : busy(a) ? "Turn running. Wait for it to finish."
@@ -897,6 +932,7 @@ export class RecoveryService {
         value.note = excluded ? reasonText.excluded : uncertain ? reasonText.uncertain_send : !value.automatic ? "Automatic goal continuation is off in Settings."
           : r?.humanRequired || a.pendingPermissions > 0 ? reasonText.input : value.attempts >= value.maxAttempts ? reasonText.goal_limit
           : r && interruptedGoal(r) ? reasonText[r.reason]
+          : r?.phase === "review" && r.reason === "usage_limit" ? reasonText.usage_limit
           : snapshotOnly ? "Showing the last checked goal state. Automatic continuation verifies the current state again before sending."
           : needsNativeOmp ? "Use Start goal to register this request as an OMP native goal. Extra continuation does not start it."
           : reading.source === "pi" && value.state === "active" ? "pi-goal continues this goal after each turn. This toggle only follows up when the session stays idle."

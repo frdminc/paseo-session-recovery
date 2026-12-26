@@ -50,17 +50,18 @@ function fixture(options: Record<string, unknown> = {}) {
   const send = vi.fn(async (_id: string, _prompt: string, _messageId: string, _expected: Agent, check: () => void) => { check(); });
   const connection = vi.fn(async () => "loaded" as "loaded" | "detached" | "unknown");
   const reconnectSession = vi.fn(async (_id: string, _expected: Agent, check: () => void) => { check(); return structuredClone(a); });
+  const usageExhausted = vi.fn(async (_id: string) => false);
   const settings = preferences.schema.parse(options);
   const hosts: RecoveryHost[] = [];
   const create = (bootKey: string) => {
     const host: RecoveryHost = { bootKey, serverId: "host", store, fetch, workspace: getWorkspace,
-      shuttingDown: vi.fn(async () => shuttingDown), goal, goalDetails, editGoal, controlGoal, supportsGoalCommand, resumeBlockedGoal, connection, reconnectSession, send, close: vi.fn(async () => {}) };
+      shuttingDown: vi.fn(async () => shuttingDown), goal, goalDetails, editGoal, controlGoal, supportsGoalCommand, resumeBlockedGoal, connection, reconnectSession, usageExhausted, send, close: vi.fn(async () => {}) };
     hosts.push(host); service = new RecoveryService(async () => host, () => clock, false); return service;
   };
   create("boot-a");
   const event = (value: Omit<RecoveryEvent, "agent">) => service.observe({ ...value, agent: { ...hook, parentAgentId: a.parentId } } as RecoveryEvent);
   return {
-    a, others, workspace, settings, store, fetch, getWorkspace, goal, goalDetails, editGoal, controlGoal, supportsGoalCommand, resumeBlockedGoal, connection, reconnectSession, send, hosts,
+    a, others, workspace, settings, store, fetch, getWorkspace, goal, goalDetails, editGoal, controlGoal, supportsGoalCommand, resumeBlockedGoal, connection, reconnectSession, usageExhausted, send, hosts,
     setDetails: (value: CodexGoalDetails | null) => { details = value; },
     setGoal: (reading: GoalReading) => { goalReading = reading; },
     get service() { return service; },
@@ -170,6 +171,25 @@ describe("일시 장애와 데몬 종료 뒤 선택한 Goal 복구", () => {
     expect(f.reconnectSession).toHaveBeenCalledOnce(); expect(f.resumeBlockedGoal).not.toHaveBeenCalled(); expect(f.controlGoal).not.toHaveBeenCalled(); expect(f.send).not.toHaveBeenCalled();
     expect(f.saved.records.session.goal).toMatchObject({ selectedKey: active.key, attempts: 1 });
   });
+  it("데몬 종료 뒤 계정 사용량이 소진됐으면 선택 Goal을 재연결하지 않고 검토로 남긴다", async () => {
+    const f = await selected(); f.idle(); await f.service.scanNow();
+    f.a.status = "closed"; f.connection.mockResolvedValue("detached"); f.usageExhausted.mockResolvedValue(true);
+    await f.restart(); f.advance(60_000); await f.service.scanNow();
+    expect(f.reconnectSession).not.toHaveBeenCalled(); expect(f.resumeBlockedGoal).not.toHaveBeenCalled(); expect(f.send).not.toHaveBeenCalled();
+    expect(f.saved.records.session).toMatchObject({ phase: "review", reason: "usage_limit" }); expect(f.saved.records.session.goalInterruption).toBeUndefined();
+    expect(f.saved.records.session.goal).toMatchObject({ selectedKey: active.key, attempts: 0 });
+    await f.restart("boot-c"); f.advance(HOUR); await f.service.scanNow(); expect(f.reconnectSession).not.toHaveBeenCalled();
+  });
+  it("일시 장애로 멈춘 Goal도 계정 사용량이 소진됐으면 네이티브 재개하지 않는다", async () => {
+    const f = await selected(); await failed(f); f.usageExhausted.mockResolvedValue(true);
+    f.advance(60_000); await f.service.scanNow();
+    expect(f.resumeBlockedGoal).not.toHaveBeenCalled(); expect(f.saved.records.session.reason).toBe("usage_limit");
+  });
+  it("사용량 한도로 실패한 선택 Goal은 일시 장애로 재개하지 않는다", async () => {
+    const f = await selected(); await failed(f, "turn-1", "usage_limit"); f.advance(HOUR); await f.service.scanNow();
+    expect(f.saved.records.session.reason).toBe("usage_limit"); expect(f.saved.records.session.goalInterruption).toBeUndefined();
+    expect(f.resumeBlockedGoal).not.toHaveBeenCalled(); expect(f.send).not.toHaveBeenCalled();
+  });
   it.each(["codex", "omp", "opencode", "claude"] as const)("데몬 종료 뒤 %s Goal은 예산을 초기화하지 않고 재연결한다", async (source) => {
     const f = await selected(); const reading = { ...active, source, nativeContinuation: source !== "codex" };
     f.setGoal(reading); f.setDetails({ reading, objective: "Fixture objective", revision: "native", identity: active.identity, tokenBudget: 100, tokensUsed: 3 });
@@ -223,6 +243,33 @@ describe("목표 미리보기와 명시적인 네이티브 제어", () => {
     f.setGoal(reading); f.setDetails({ reading, objective: "Private fixture objective", revision: "native-revision", tokenBudget: 100, tokensUsed: 3 });
     await f.service.configure(f.settings); return f;
   }
+  it.each(["codex", "opencode"] as const)("%s 소유 연결의 /goal 누락이 확인되면 재시도를 잠그고 명시적 조회로 복구를 확인한다", async source => {
+    const f = await controls(source, "paused"), before = f.saved;
+    const initial = await f.service.readGoalEditor("session");
+    expect(f.supportsGoalCommand).not.toHaveBeenCalled();
+    f.controlGoal.mockRejectedValueOnce(new RecoveryError("Native goal commands are unavailable for this session."));
+    await expect(f.service.actOnGoal({ ticket: initial.actionTicket!, confirmBudgetReset: source === "opencode" })).rejects.toThrow(/Native goal commands/);
+    expect(await f.service.goalControl("session", true, false, true)).toMatchObject({ nativeActionReady: false });
+    f.supportsGoalCommand.mockResolvedValue(false);
+    const view = await f.service.readGoalEditor("session");
+    expect(view).toMatchObject({ objective: "Private fixture objective", action: "resume", actionTicket: null, ticket: null,
+      note: expect.stringContaining("Paseo is not advertising /goal") });
+    expect(await f.service.goalControl("session", true, false, true)).toMatchObject({ nativeAction: "resume", nativeActionReady: false,
+      nativeActionNote: expect.stringContaining("Native /goal unavailable") });
+    expect(f.supportsGoalCommand).toHaveBeenCalledOnce();
+    expect(f.saved.records).toEqual(before.records); expect(f.send).not.toHaveBeenCalled(); expect(f.controlGoal).toHaveBeenCalledOnce();
+    f.supportsGoalCommand.mockResolvedValue(true);
+    expect(await f.service.readGoalEditor("session")).toMatchObject({ actionTicket: expect.any(String), ticket: expect.any(String) });
+    expect(await f.service.goalControl("session", true, false, true)).toMatchObject({ nativeActionReady: true });
+    expect(f.supportsGoalCommand).toHaveBeenCalledTimes(2);
+  });
+  it("명령 누락은 같은 제공자여도 교체된 세션 연결의 제어를 잠그지 않는다", async () => {
+    const f = await controls("codex", "paused"), view = await f.service.readGoalEditor("session");
+    f.controlGoal.mockRejectedValueOnce(new RecoveryError("Native goal commands are unavailable for this session."));
+    await expect(f.service.actOnGoal({ ticket: view.actionTicket! })).rejects.toThrow(/Native goal commands/);
+    f.a.sessionId = "replacement-session";
+    expect(await f.service.goalControl("session", true, false, true)).toMatchObject({ nativeActionReady: true });
+  });
   it.each(["codex", "opencode", "omp"] as const)("멈춘 %s 세션의 active Goal은 Pause 대신 연결 복원용 Resume를 제공한다", async (source) => {
     const f = await controls(source); f.a.status = "closed"; f.a.activeTurn = null; f.connection.mockResolvedValue("detached");
     if (source === "omp") f.setDetails({ reading: { state: "active", key: "original-goal", evidence: true, source: "omp", nativeContinuation: true },
@@ -396,6 +443,24 @@ describe("목표 미리보기와 명시적인 네이티브 제어", () => {
     expect(f.goalDetails).toHaveBeenCalledExactlyOnceWith("session", { allowTimeline: false });
     expect(f.saved).toEqual(before); expect(f.controlGoal).not.toHaveBeenCalled();
     expect(JSON.stringify(f.saved)).not.toContain("Private fixture objective");
+  });
+  it("Goal이 없어도 예약을 반환하고 15초 캐시 후 갱신하며 실행이나 저장을 하지 않는다", async () => {
+    const f = await controls();
+    const schedules = { complete: false, reportedAt: null, jobs: [{ id: "timer", kind: "cron" as const,
+      schedule: "*/5 * * * *", recurring: true, nextRunAt: null }] };
+    f.setDetails({ reading: { source: "claude", state: "cleared", key: null, evidence: false },
+      objective: null, revision: "", tokenBudget: null, tokensUsed: null, schedules });
+    const before = f.saved;
+    expect(await f.service.goalControl("session", false, false, true)).toMatchObject({ schedules, visible: false, nativeAction: null });
+    expect(await f.service.readGoalEditor("session")).toMatchObject({ schedules, objective: null, actionTicket: null });
+    const reads = f.goalDetails.mock.calls.length;
+    await f.service.goalControl("session", false, false, true); expect(f.goalDetails).toHaveBeenCalledTimes(reads);
+    f.advance(15_001);
+    f.setDetails({ reading: { source: "claude", state: "cleared", key: null, evidence: false },
+      objective: null, revision: "", tokenBudget: null, tokensUsed: null, schedules: null });
+    expect(await f.service.goalControl("session", false, false, true)).toMatchObject({ schedules: null });
+    expect(f.goalDetails).toHaveBeenCalledTimes(reads + 1);
+    expect(f.saved).toEqual(before); expect(f.send).not.toHaveBeenCalled(); expect(f.controlGoal).not.toHaveBeenCalled();
   });
   it("여러 화면의 같은 fresh 미리보기는 진행 중인 네이티브 읽기를 공유한다", async () => {
     const f = await controls(); let release!: (value: CodexGoalDetails | null) => void;
@@ -1154,6 +1219,12 @@ describe("goal continuation", () => {
     expect(f.send).toHaveBeenCalledTimes(1); expect(f.send.mock.calls[0][1]).toContain("goal was still active");
     expect(f.saved.records.session.goal?.attempts).toBe(1);
   });
+  it("holds a goal continuation while the account usage is exhausted", async () => {
+    const f = fixture({ continueGoals: true }); f.setGoal(active); await select(f); await ended(f);
+    f.usageExhausted.mockResolvedValue(true); f.advance(60_000); await f.service.scanNow(); await f.service.scanNow();
+    expect(f.send).not.toHaveBeenCalled(); expect(f.saved.records.session.reason).toBe("usage_limit"); expect(f.saved.records.session.goal?.attempts).toBe(0);
+    expect(await f.service.goalControl("session", true)).toMatchObject({ note: "The account usage limit is reached; automatic recovery is held" });
+  });
   it("does not treat an old finished marker as completion of an unobserved continuation", async () => {
     const f = fixture({ continueGoals: true }); f.setGoal(active); await select(f); await ended(f);
     f.advance(60_000); await f.service.scanNow();
@@ -1400,6 +1471,37 @@ describe("restart recovery", () => {
   });
 });
 describe("bounded attempts and delivery", () => {
+  it("holds daemon-restart recovery for review while the account usage is exhausted", async () => {
+    const f = fixture(); await f.track(); f.idle(); await f.restart(); f.usageExhausted.mockResolvedValue(true);
+    f.advance(60_000); await f.service.scanNow();
+    expect(f.usageExhausted).toHaveBeenCalledWith("session"); expect(f.send).not.toHaveBeenCalled();
+    expect(f.row()).toMatchObject({ phase: "review", reason: "usage_limit", canResume: true });
+    f.advance(HOUR); await f.service.scanNow(); await f.restart("boot-c"); f.advance(HOUR); await f.service.scanNow();
+    expect(f.send).not.toHaveBeenCalled(); expect(f.saved.records.session.attempts).toBe(0);
+  });
+  it("lets the user resume a usage hold manually", async () => {
+    const f = fixture(); await f.track(); f.idle(); await f.restart(); f.usageExhausted.mockResolvedValue(true);
+    f.advance(60_000); await f.service.scanNow();
+    const preview = await f.service.prepare("session"); await f.service.resume(preview.token);
+    expect(f.send).toHaveBeenCalledOnce(); expect(f.saved.records.session).toMatchObject({ phase: "resumed", reason: "sent" });
+  });
+  it("keeps daemon-restart recovery when the usage report cannot be read", async () => {
+    const f = fixture(); await f.track(); f.idle(); await f.restart(); f.usageExhausted.mockRejectedValue(new Error("Usage unavailable"));
+    f.advance(60_000); await f.service.scanNow(); expect(f.send).toHaveBeenCalledOnce();
+  });
+  it("never retries a usage-limit failure, even with transient retries on", async () => {
+    const f = fixture({ retryTransientErrors: true }); await f.track(); f.idle();
+    await f.event({ kind: "end", turnId: "turn-1", outcome: { kind: "failed", error: { code: "usage_limit" } } } as Omit<RecoveryEvent, "agent">);
+    expect(f.row()).toMatchObject({ phase: "review", reason: "usage_limit" });
+    f.advance(HOUR); await f.service.scanNow(); await f.restart(); f.advance(HOUR); await f.service.scanNow();
+    expect(f.send).not.toHaveBeenCalled();
+  });
+  it("holds a transient retry once the account usage is exhausted", async () => {
+    const f = fixture({ retryTransientErrors: true }); await f.track(); f.idle();
+    await f.event({ kind: "end", turnId: "turn-1", outcome: { kind: "failed", error: { code: "server_overloaded" } } } as Omit<RecoveryEvent, "agent">);
+    f.usageExhausted.mockResolvedValue(true); f.advance(60_000); await f.service.scanNow();
+    expect(f.row()?.reason).toBe("usage_limit"); expect(f.send).not.toHaveBeenCalled();
+  });
   it("retries a normalized Codex capacity failure with bounded backoff in the same session", async () => {
     const f = fixture({ retryTransientErrors: true, maxAttempts: 2 }); await f.track(); f.idle();
     for (const [index, delay] of [60_000, 120_000].entries()) {
@@ -1741,5 +1843,25 @@ describe("Hermes goals", () => {
     f.advance(HOUR); await f.service.scanNow();
     expect(f.saved.records.session).toMatchObject({ phase: "review", reason: "goal_check" });
     expect(f.send).not.toHaveBeenCalled(); expect(f.resumeBlockedGoal).not.toHaveBeenCalled(); expect(f.controlGoal).not.toHaveBeenCalled();
+  });
+  it("rechecks /goal availability on explicit editor reload after a missing Hermes goal command", async () => {
+    const f = await hermes("paused"), before = f.saved;
+    const initial = await f.service.readGoalEditor("session");
+    expect(f.supportsGoalCommand).not.toHaveBeenCalled();
+    f.controlGoal.mockRejectedValueOnce(new RecoveryError("Native goal commands are unavailable for this session."));
+    await expect(f.service.actOnGoal({ ticket: initial.actionTicket! })).rejects.toThrow(/Native goal commands/);
+    expect(await f.service.goalControl("session", true, false, true)).toMatchObject({ nativeActionReady: false });
+    f.supportsGoalCommand.mockResolvedValue(false);
+    const unavailable = await f.service.readGoalEditor("session");
+    expect(unavailable).toMatchObject({ objective: "Fixture objective", action: "resume", actionTicket: null, ticket: null,
+      note: expect.stringContaining("Paseo is not advertising /goal") });
+    expect(f.supportsGoalCommand).toHaveBeenCalledExactlyOnceWith("session", "hermes");
+    expect(await f.service.goalControl("session", true, false, true)).toMatchObject({ nativeAction: "resume", nativeActionReady: false,
+      nativeActionNote: expect.stringContaining("Native /goal unavailable") });
+    expect(f.saved.records).toEqual(before.records); expect(f.send).not.toHaveBeenCalled(); expect(f.controlGoal).toHaveBeenCalledOnce();
+    f.supportsGoalCommand.mockResolvedValue(true);
+    expect(await f.service.readGoalEditor("session")).toMatchObject({ actionTicket: expect.any(String), ticket: expect.any(String) });
+    expect(await f.service.goalControl("session", true, false, true)).toMatchObject({ nativeActionReady: true });
+    expect(f.supportsGoalCommand).toHaveBeenCalledTimes(2);
   });
 });

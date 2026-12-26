@@ -68,7 +68,7 @@ export function createGoalPillController(read: (id: string, fresh: boolean) => P
     const revision = target ? ++target.revision : 0;
     const value = await read(id, fresh);
     if (stopped || !target || targets.get(id) !== target || target.revision !== revision) return value;
-    if ((value.visible || value.objective) && value.workspaceId === target.agent.workspaceId) {
+    if ((value.visible || value.objective || value.schedules?.jobs.length) && value.workspaceId === target.agent.workspaceId) {
       if (!target.pill) target.pill = add(id, value.workspaceId!);
       target.pill.observe?.(target.agent);
       target.pill.update(value);
@@ -118,7 +118,7 @@ export function createGoalPillController(read: (id: string, fresh: boolean) => P
         void refresh(id, fresh).then((value) => {
           // 느린 요청이 끝난 시점부터 간격을 계산하고, 중간 변경을 보존한다.
           if (targets.get(id) === target && target.revision === revision && !target.fresh) {
-            target.nextCheck = now() + (value.visible ? 15_000 : 300_000);
+            target.nextCheck = now() + (value.visible || value.schedules?.jobs.length ? 15_000 : 300_000);
           }
         }, () => {
           if (targets.get(id) === target && target.revision === revision) {

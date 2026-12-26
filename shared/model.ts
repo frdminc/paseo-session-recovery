@@ -37,7 +37,18 @@ export function backoff(settings: Preferences, attempts: number): number { retur
 export function isTransient(code: string | undefined): boolean {
   return /^(?:ECONNRESET|ECONNREFUSED|ETIMEDOUT|EAI_AGAIN|connection_lost|connection_reset|network_error|service_unavailable|server_overloaded|overloaded_error|model_overloaded|model_capacity_exceeded|502|503|504|529)$/i.test(code ?? "");
 }
+// Usage, quota, and billing limits are not interruptions. Codex and several
+// gateways report them without a code, so only the normalized code is kept.
+const USAGE_LIMIT_CODE = /^(?:usage_limit(?:_reached|_exceeded)?|insufficient_quota|quota_exceeded)$/i;
+const USAGE_LIMIT_TEXT = /\b(?:hit|reached) your usage limit\b|\b(?:usage|session|weekly|5-hour) limit (?:has been )?reached\b|\bquota exceeded\b|\bexceeded your current quota\b|\binsufficient_quota\b|\brequires more credits\b|\bno available balance\b|\bcredit balance is too low\b/i;
+// A pooled gateway (codex-lb) that is down or has no usable account keeps failing
+// the same way, so retrying only repeats the error. Hold these for review.
+const POOL_EXHAUSTED_TEXT = /\bno (?:available|active|usable|healthy) accounts?\b|\ball accounts? (?:are |have been )?(?:exhausted|rate.?limited|unavailable)\b/i;
+const BACKEND_UNREACHABLE_CODE = /^(?:ECONNREFUSED|EHOSTUNREACH|ENETUNREACH)$/i;
+const BACKEND_UNREACHABLE_TEXT = /\bconnection refused\b|\bos error (?:61|111)\b|\bstream disconnected before completion\b|\bhost is unreachable\b/i;
 export function normalizeProviderErrorCode(provider: string, error: { code?: string; message: string }): string | undefined {
+  if (USAGE_LIMIT_CODE.test(error.code ?? "") || USAGE_LIMIT_TEXT.test(error.message ?? "") || POOL_EXHAUSTED_TEXT.test(error.message ?? "")) return "usage_limit";
+  if (BACKEND_UNREACHABLE_CODE.test(error.code ?? "") || BACKEND_UNREACHABLE_TEXT.test(error.message ?? "")) return "backend_unreachable";
   // Paseo's Codex adapter can omit the code for this exact temporary failure.
   if (error.code === undefined && provider === "codex" && error.message === "Selected model is at capacity. Please try a different model.") return "server_overloaded";
   return error.code;

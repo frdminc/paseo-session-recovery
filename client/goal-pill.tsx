@@ -6,6 +6,7 @@ import { createGoalPillController, type GoalPillController, type PillAgent } fro
 import { GoalPillIcon } from "./goal-pill-icon";
 import { GoalEditorContent } from "./goal-editor";
 import { goalErrorText, goalPreviewLabel } from "./goal-presentation";
+import { SchedulesContent } from "./schedules";
 
 export function contributeGoalPills(client: PluginClientContext): () => void {
   const lifetime = new AbortController();
@@ -17,12 +18,15 @@ export function contributeGoalPills(client: PluginClientContext): () => void {
       let lastLabel = "Goal";
       let lastPlayback = "";
       let playback: PluginButtonRegistration | undefined;
+      let schedules: PluginButtonRegistration | undefined;
+      let schedulesLabel = "";
       const observe = () => controller.mount(id);
       const Icon = (props: PluginButtonIconProps) => <GoalPillIcon {...props} observe={observe} />;
       const Content = (props: PluginButtonContentProps) => <GoalEditorContent {...props} agentId={id} showPlayback={false}
         onChanged={() => { void controller.refresh(id).catch(() => {}); }} />;
       const PlaybackContent = (props: PluginButtonContentProps) => <GoalEditorContent {...props} agentId={id} showPlayback
         onChanged={() => { void controller.refresh(id).catch(() => {}); }} />;
+      const LoopContent = (props: PluginButtonContentProps) => <SchedulesContent {...props} agentId={id} />;
       const act = async () => {
         try {
         const expected = current;
@@ -38,7 +42,10 @@ export function contributeGoalPills(client: PluginClientContext): () => void {
           await controller.refresh(id).catch(() => {});
           throw new Error("The goal changed. Review it before trying again.");
         }
-        if (!latest.actionTicket) throw new Error(latest.note || latest.actionNote || "Native controls are unavailable. Open the goal to review its state.");
+        if (!latest.actionTicket) {
+          await controller.refresh(id).catch(() => {});
+          throw new Error(latest.note || latest.actionNote || "Native controls are unavailable. Open the goal to review its state.");
+        }
         // OpenCode resume needs the sheet's explicit new-budget action.
         if (latest.source === "opencode" && latest.action === "resume" && !latest.reconnect) throw new Error("Open this goal and review the new budget window before resuming.");
         try { await client.rpc(actOnGoalRpc, { ticket: latest.actionTicket, confirmBudgetReset: false }); }
@@ -73,9 +80,26 @@ export function contributeGoalPills(client: PluginClientContext): () => void {
         if (playback) playback.update(button);
         else playback = client.addComposerPill({ id: "goal-playback", agentId: id, workspaceId, button });
       };
-      return { remove: () => { pill.remove(); playback?.remove(); }, observe: (agent) => { observed = agent; updateLabel(); updatePlayback(); }, update: (value) => {
+      const updateSchedules = () => {
+        const report = current?.source === "claude" ? current.schedules : null;
+        const label = report?.jobs.length ? `Schedules · ${report.jobs.length}` : "";
+        if (label === schedulesLabel) return;
+        schedulesLabel = label;
+        if (!label) { schedules?.update({ visible: false }); return; }
+        const button = { title: "Schedules last reported by Claude", icon: "Clock", label, visible: true,
+          behavior: { kind: "popover" as const, Content: LoopContent } };
+        if (schedules) schedules.update(button);
+        else schedules = client.addComposerPill({ id: "claude-schedules", agentId: id, workspaceId, button });
+      };
+      return { remove: () => { pill.remove(); playback?.remove(); schedules?.remove(); }, observe: (agent) => {
+        if (observed && (observed.status !== agent.status || observed.activeTurn?.turnId !== agent.activeTurn?.turnId ||
+            observed.provider !== agent.provider || observed.persistence?.sessionId !== agent.persistence?.sessionId)) {
+          if (current) current = { ...current, schedules: null };
+        }
+        observed = agent; updateLabel(); updatePlayback(); updateSchedules();
+      }, update: (value) => {
         current = value;
-        updateLabel(); updatePlayback();
+        updateLabel(); updatePlayback(); updateSchedules();
       } };
     },
   );
